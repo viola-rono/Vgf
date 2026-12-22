@@ -1,0 +1,406 @@
+import SwiftUI
+
+enum MainTab: String, CaseIterable, Identifiable {
+    case home, reels, post, chats, profile
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home: return "Home"
+        case .reels: return "Reels"
+        case .post: return "Post"
+        case .chats: return "Chats"
+        case .profile: return "Profile"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .home: return "house"
+        case .reels: return "film"
+        case .post: return "plus"
+        case .chats: return "ellipsis.message"
+        case .profile: return "person"
+        }
+    }
+}
+
+enum HeaderDestination: String, Identifiable {
+    case search, notifications, contacts
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .search: return "Search"
+        case .notifications: return "Notifications"
+        case .contacts: return "Contacts"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .search: return "magnifyingglass"
+        case .notifications: return "bell"
+        case .contacts: return "person.2"
+        }
+    }
+}
+
+struct MainHomeView: View {
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var authClient: TelefamAuthClient
+    let ownerUserId: String
+
+    let profileAvatar: UIImage?
+    let isOnline: Bool
+    let initialTab: MainTab
+    let onEditProfile: () -> Void
+    let onAvatarUpdated: (UIImage) -> Void
+
+    @State private var selectedTab: MainTab
+    @State private var headerDestination: HeaderDestination?
+    @State private var contactsInitialTab: ContactsTabOption = .all
+
+    init(
+        authClient: TelefamAuthClient,
+        ownerUserId: String,
+        profileAvatar: UIImage?,
+        isOnline: Bool,
+        initialTab: MainTab = .home,
+        onEditProfile: @escaping () -> Void = {},
+        onAvatarUpdated: @escaping (UIImage) -> Void = { _ in }
+    ) {
+        self.authClient = authClient
+        self.ownerUserId = ownerUserId
+        self.profileAvatar = profileAvatar
+        self.isOnline = isOnline
+        self.initialTab = initialTab
+        self.onEditProfile = onEditProfile
+        self.onAvatarUpdated = onAvatarUpdated
+        _selectedTab = State(initialValue: initialTab)
+    }
+
+    private var screenBg: Color {
+        scheme == .dark ? Color.telefamDarkBg : Color.white
+    }
+
+    private var barBg: Color {
+        scheme == .dark ? Color(red: 0.04, green: 0.04, blue: 0.05) : Color(red: 0.985, green: 0.985, blue: 0.992)
+    }
+
+    private var dividerColor: Color {
+        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    private var circleFill: Color {
+        scheme == .dark ? Color(red: 0.07, green: 0.07, blue: 0.09) : Color(red: 0.95, green: 0.95, blue: 0.965)
+    }
+
+    private var circleBorder: Color {
+        scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)
+    }
+
+    private var inactiveColor: Color {
+        scheme == .dark ? Color(white: 0.72) : Color(white: 0.36)
+    }
+
+    var body: some View {
+        ZStack {
+            screenBg.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                let isFullBleedProfile = (selectedTab == .profile && headerDestination == nil)
+
+                if !isFullBleedProfile {
+                    // Header bar matching uploaded screenshot (no fake notification counts)
+                    if let headerDest = headerDestination {
+                        HStack(spacing: 6) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { headerDestination = nil }
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                    .frame(minWidth: 48, minHeight: 48)
+                            }
+                            .accessibilityLabel("Back")
+
+                            Text(headerDest.title)
+                                .font(.inter(21, weight: .bold))
+                                .foregroundColor(.primary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                    } else {
+                        HStack {
+                            HStack(spacing: 10) {
+                                TelefamLogoBadge(size: 38)
+                                TelefamWordmark(size: 24)
+                            }
+                            Spacer()
+                            HStack(spacing: 8) {
+                                HeaderIconCircle(
+                                    systemName: "magnifyingglass",
+                                    accessibilityLabel: "Search",
+                                    fill: circleFill,
+                                    border: circleBorder
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .search }
+                                }
+                                HeaderIconCircle(
+                                    systemName: "bell",
+                                    accessibilityLabel: "Notifications",
+                                    fill: circleFill,
+                                    border: circleBorder
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .notifications }
+                                }
+                                HeaderIconCircle(
+                                    systemName: "person.2",
+                                    accessibilityLabel: "Contacts",
+                                    fill: circleFill,
+                                    border: circleBorder
+                                ) {
+                                    contactsInitialTab = .all
+                                    withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .contacts }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+
+                    Rectangle().fill(dividerColor).frame(height: 1)
+                }
+
+                if !isOnline && !isFullBleedProfile {
+                    Label("Offline mode — staying signed in until connection returns.", systemImage: "wifi.slash")
+                        .font(.inter(12, weight: .medium))
+                        .foregroundColor(.primary)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                }
+
+                if headerDestination == .contacts {
+                    ContactsView(
+                        authClient: authClient,
+                        ownerUserId: ownerUserId,
+                        initialTab: contactsInitialTab
+                    )
+                    .id(contactsInitialTab)
+                } else if isFullBleedProfile {
+                    ZStack(alignment: .bottom) {
+                        OwnerProfileView(
+                            authClient: authClient,
+                            ownerUserId: ownerUserId,
+                            fallbackAvatar: profileAvatar,
+                            onEditProfile: onEditProfile,
+                            onOpenFollowers: {
+                                contactsInitialTab = .followers
+                                withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .contacts }
+                            },
+                            onOpenFollowing: {
+                                contactsInitialTab = .following
+                                withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .contacts }
+                            },
+                            onAvatarUpdated: onAvatarUpdated
+                        )
+                        if !isOnline {
+                            Label("Offline mode — staying signed in until connection returns.", systemImage: "wifi.slash")
+                                .font(.inter(12, weight: .medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.black.opacity(0.75))
+                                .clipShape(Capsule())
+                                .padding(.bottom, 10)
+                        }
+                    }
+                } else {
+                    // Clean Coming Soon state — zero fake posts, stories, or counts
+                    Spacer()
+                    let activeTitle = headerDestination?.title ?? selectedTab.title
+                    let activeIcon = headerDestination?.systemIcon ?? selectedTab.systemIcon
+
+                    VStack(spacing: 14) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.telefamRed.opacity(scheme == .dark ? 0.14 : 0.10))
+                                .overlay(Circle().stroke(Color.telefamRed.opacity(0.28), lineWidth: 1))
+                                .frame(width: 72, height: 72)
+                            Image(systemName: activeIcon)
+                                .font(.system(size: 28, weight: .medium))
+                                .foregroundColor(.telefamRed)
+                        }
+                        Text(activeTitle)
+                            .font(.inter(22, weight: .bold))
+                            .foregroundColor(.primary)
+                        Text("Coming Soon")
+                            .font(.inter(15, weight: .medium))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+
+                // Persistent 5-item bottom bar with elevated crimson + Post button
+                ZStack(alignment: .top) {
+                    barBg.ignoresSafeArea(edges: .bottom)
+                    Rectangle().fill(dividerColor).frame(height: 1)
+
+                    HStack(spacing: 0) {
+                        BottomBarItem(
+                            title: "Home",
+                            systemName: selectedTab == .home ? "house.fill" : "house",
+                            selected: selectedTab == .home,
+                            inactiveColor: inactiveColor
+                        ) {
+                            selectedTab = .home
+                            headerDestination = nil
+                        }
+
+                        BottomBarItem(
+                            title: "Reels",
+                            systemName: "film",
+                            selected: selectedTab == .reels,
+                            inactiveColor: inactiveColor
+                        ) {
+                            selectedTab = .reels
+                            headerDestination = nil
+                        }
+
+                        Button {
+                            selectedTab = .post
+                            headerDestination = nil
+                        } label: {
+                            VStack(spacing: 2) {
+                                ZStack {
+                                    Circle()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [.telefamRedBright, .telefamRed, .telefamRedDeep],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                        .frame(width: 50, height: 50)
+                                        .overlay(Circle().stroke(barBg, lineWidth: 2))
+                                        .shadow(color: .telefamRed.opacity(0.45), radius: 8, y: 4)
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 24, weight: .bold))
+                                        .foregroundColor(.white)
+                                }
+                                .offset(y: -12)
+
+                                Text("Post")
+                                    .font(.inter(11, weight: selectedTab == .post ? .bold : .medium))
+                                    .foregroundColor(selectedTab == .post ? .telefamRed : inactiveColor)
+                                    .offset(y: -8)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 56)
+                        }
+                        .accessibilityLabel("Create post")
+
+                        BottomBarItem(
+                            title: "Chats",
+                            systemName: "ellipsis.message",
+                            selected: selectedTab == .chats,
+                            inactiveColor: inactiveColor
+                        ) {
+                            selectedTab = .chats
+                            headerDestination = nil
+                        }
+
+                        Button {
+                            selectedTab = .profile
+                            headerDestination = nil
+                        } label: {
+                            VStack(spacing: 4) {
+                                ZStack {
+                                    if let profileAvatar {
+                                        Image(uiImage: profileAvatar)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 28, height: 28)
+                                            .clipShape(Circle())
+                                    } else {
+                                        Image(systemName: "person")
+                                            .font(.system(size: 16, weight: .medium))
+                                            .foregroundColor(selectedTab == .profile ? .telefamRed : inactiveColor)
+                                            .frame(width: 28, height: 28)
+                                    }
+                                }
+                                .overlay(
+                                    Circle().stroke(
+                                        selectedTab == .profile ? Color.telefamRed : inactiveColor.opacity(0.55),
+                                        lineWidth: selectedTab == .profile ? 2 : 1.2
+                                    )
+                                )
+                                Text("Profile")
+                                    .font(.inter(11, weight: selectedTab == .profile ? .bold : .medium))
+                                    .foregroundColor(selectedTab == .profile ? .telefamRed : inactiveColor)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 56)
+                        }
+                        .accessibilityLabel("Profile")
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+                }
+                .frame(height: 66)
+            }
+        }
+    }
+}
+
+private struct HeaderIconCircle: View {
+    let systemName: String
+    let accessibilityLabel: String
+    let fill: Color
+    let border: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(fill)
+                    .overlay(Circle().stroke(border, lineWidth: 1))
+                    .frame(width: 42, height: 42)
+                Image(systemName: systemName)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundColor(.primary)
+            }
+            .frame(minWidth: 48, minHeight: 48)
+        }
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct BottomBarItem: View {
+    let title: String
+    let systemName: String
+    let selected: Bool
+    let inactiveColor: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemName)
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundColor(selected ? .telefamRed : inactiveColor)
+                Text(title)
+                    .font(.inter(11, weight: selected ? .bold : .medium))
+                    .foregroundColor(selected ? .telefamRed : inactiveColor)
+            }
+            .frame(maxWidth: .infinity, minHeight: 56)
+        }
+        .accessibilityLabel(title)
+    }
+}

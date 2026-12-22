@@ -1,0 +1,6 @@
+{
+  "name": "Telefam",
+  "description": "Telefam social onboarding and secure authentication app with phone OTP, Google Sign-In, Ktor PostgreSQL RLS backend, and iOS companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

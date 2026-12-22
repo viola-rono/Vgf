@@ -1,0 +1,85 @@
+package com.telefam.forrum.backend.security
+
+import java.util.Base64
+
+data class ServerConfig(
+    val port: Int,
+    val isProduction: Boolean,
+    val trustProxyHeaders: Boolean,
+    val databaseUrl: String,
+    val databaseUser: String,
+    val databasePassword: String,
+    val jwtSecret: ByteArray,
+    val jwtIssuer: String,
+    val jwtAudience: String,
+    val hmacPepper: ByteArray,
+    val dataEncryptionKey: ByteArray,
+    val googleWebClientId: String,
+    val appleClientId: String,
+    val smsGatewayUrl: String,
+    val smsGatewayApiKey: String,
+    val smsGatewaySenderId: String,
+    val avatarStorageDir: String,
+    val publicBaseUrl: String,
+    val avatarSigningKey: ByteArray,
+    val avatarUrlTtlSeconds: Long
+) {
+    companion object {
+        fun fromEnv(env: Map<String, String> = System.getenv()): ServerConfig {
+            val environment = env["ENVIRONMENT"]?.lowercase()?.trim() ?: "production"
+            val isProduction = environment == "production" || environment == "prod"
+
+            fun required(name: String): String {
+                val value = env[name]?.trim()
+                if (value.isNullOrEmpty()) {
+                    throw IllegalStateException("Missing required server configuration: $name")
+                }
+                return value
+            }
+
+            val encKeyBytes = Base64.getDecoder().decode(required("DATA_ENCRYPTION_KEY_BASE64"))
+            require(encKeyBytes.size == 32) {
+                "DATA_ENCRYPTION_KEY_BASE64 must decode to exactly 32 bytes (AES-256)"
+            }
+
+            val jwtSecret = required("JWT_SECRET").toByteArray(Charsets.UTF_8)
+            require(jwtSecret.size >= 32) { "JWT_SECRET must be at least 32 bytes" }
+
+            val hmacPepper = required("HMAC_PEPPER").toByteArray(Charsets.UTF_8)
+            require(hmacPepper.size >= 32) { "HMAC_PEPPER must be at least 32 bytes" }
+
+            val rawAvatarKey = env["AVATAR_SIGNING_SECRET_BASE64"]?.trim().orEmpty()
+            val avatarSigningKey = if (rawAvatarKey.isNotEmpty()) {
+                Base64.getDecoder().decode(rawAvatarKey).also {
+                    require(it.size >= 32) { "AVATAR_SIGNING_SECRET_BASE64 must decode to at least 32 bytes" }
+                }
+            } else {
+                com.telefam.forrum.backend.contacts.AvatarUrlSigner.deriveFallbackKey(hmacPepper)
+            }
+            val avatarTtl = (env["AVATAR_URL_TTL_SECONDS"]?.toLongOrNull() ?: 900L).coerceIn(60L, 3600L)
+
+            return ServerConfig(
+                port = env["PORT"]?.toIntOrNull() ?: 8080,
+                isProduction = isProduction,
+                trustProxyHeaders = env["TRUST_PROXY_HEADERS"]?.equals("true", ignoreCase = true) == true,
+                databaseUrl = required("DATABASE_URL"),
+                databaseUser = required("DATABASE_USER"),
+                databasePassword = required("DATABASE_PASSWORD"),
+                jwtSecret = jwtSecret,
+                jwtIssuer = env["JWT_ISSUER"]?.trim().orEmpty().ifEmpty { "https://api.telefam.app" },
+                jwtAudience = env["JWT_AUDIENCE"]?.trim().orEmpty().ifEmpty { "telefam-mobile" },
+                hmacPepper = hmacPepper,
+                dataEncryptionKey = encKeyBytes,
+                googleWebClientId = env["GOOGLE_WEB_CLIENT_ID"]?.trim().orEmpty(),
+                appleClientId = env["APPLE_CLIENT_ID"]?.trim().orEmpty().ifEmpty { "com.telefam.forrum.app" },
+                smsGatewayUrl = env["SMS_GATEWAY_URL"]?.trim().orEmpty(),
+                smsGatewayApiKey = env["SMS_GATEWAY_API_KEY"]?.trim().orEmpty(),
+                smsGatewaySenderId = env["SMS_GATEWAY_SENDER_ID"]?.trim().orEmpty().ifEmpty { "Telefam" },
+                avatarStorageDir = env["AVATAR_STORAGE_DIR"]?.trim().orEmpty().ifEmpty { "/var/lib/telefam/avatars" },
+                publicBaseUrl = env["PUBLIC_BASE_URL"]?.trim()?.trimEnd('/').orEmpty().ifEmpty { "https://api.telefam.app" },
+                avatarSigningKey = avatarSigningKey,
+                avatarUrlTtlSeconds = avatarTtl
+            )
+        }
+    }
+}
