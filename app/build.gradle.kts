@@ -21,12 +21,12 @@ android {
     buildConfigField(
         "String",
         "TELEFAM_API_BASE_URL",
-        "\"${System.getenv("TELEFAM_API_BASE_URL") ?: "https://api.telefam.app"}\""
+        "\"${System.getenv("TELEFAM_API_BASE_URL") ?: "https://backend-production-ebd23b7d.up.railway.app"}\""
     )
     buildConfigField(
         "String",
         "GOOGLE_WEB_CLIENT_ID",
-        "\"${System.getenv("GOOGLE_WEB_CLIENT_ID") ?: ""}\""
+        "\"${System.getenv("GOOGLE_WEB_CLIENT_ID") ?: "690981910278-55gac0fv8b4bt5qrngte2toinn7c0887.apps.googleusercontent.com"}\""
     )
     buildConfigField(
         "String",
