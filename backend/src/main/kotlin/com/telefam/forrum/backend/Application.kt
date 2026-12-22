@@ -36,7 +36,6 @@ import io.ktor.http.content.forEachPart
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.ApplicationSendPipeline
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
@@ -46,6 +45,7 @@ import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.plugins.origin
 import io.ktor.server.plugins.statuspages.StatusPages
+import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
 import io.ktor.server.request.receiveMultipart
@@ -271,9 +271,9 @@ fun Application.configureTelefamAuthServer(
     }
 
     sendPipeline.intercept(ApplicationSendPipeline.Before) {
-        if (call.response.headers[HttpHeaders.CacheControl] == null) {
-            call.response.header(HttpHeaders.CacheControl, "no-store")
-            call.response.header(HttpHeaders.Pragma, "no-cache")
+        if (context.response.headers[HttpHeaders.CacheControl] == null) {
+            context.response.header(HttpHeaders.CacheControl, "no-store")
+            context.response.header(HttpHeaders.Pragma, "no-cache")
         }
     }
 

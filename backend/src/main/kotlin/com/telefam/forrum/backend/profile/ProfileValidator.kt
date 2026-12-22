@@ -37,6 +37,7 @@ object ProfileValidator {
     private val USERNAME_REGEX = Regex("^[a-z0-9._]{3,24}$")
     private val CONSECUTIVE_PUNCT_REGEX = Regex("[._]{2,}")
     private val CONTROL_AND_BIDI_REGEX = Regex("[\\p{Cc}\\p{Cf}\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+    private val BIO_CONTROL_AND_BIDI_REGEX = Regex("[\\p{Cc}&&[^\\r\\n\\t]]|[\\p{Cf}\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
     private val MULTI_SPACE_REGEX = Regex("\\s+")
     private val MULTI_NEWLINE_REGEX = Regex("\\n{3,}")
     private val STRICT_ISO_DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd")
@@ -65,7 +66,7 @@ object ProfileValidator {
     fun sanitizeBio(raw: String): String =
         raw.replace("\r\n", "\n")
             .replace("\r", "\n")
-            .replace(CONTROL_AND_BIDI_REGEX, "")
+            .replace(BIO_CONTROL_AND_BIDI_REGEX, "")
             .replace("<", "")
             .replace(">", "")
             .replace(MULTI_NEWLINE_REGEX, "\n\n")
