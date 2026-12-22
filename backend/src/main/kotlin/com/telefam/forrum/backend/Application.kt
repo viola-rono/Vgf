@@ -317,6 +317,9 @@ fun Application.configureTelefamAuthServer(
         get("/health") {
             call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
         }
+        get("/v1/health") {
+            call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+        }
 
         route("/v1/auth") {
 
