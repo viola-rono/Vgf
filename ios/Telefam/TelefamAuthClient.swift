@@ -89,6 +89,10 @@ final class TelefamAuthClient: ObservableObject {
     @Published var isOnline: Bool = true
     let contactsCache = ContactsEncryptedCache()
     let ownerProfileStore = OwnerProfileEncryptedStore()
+    let visitedProfileCache = VisitedProfileEncryptedCache()
+    @Published var lastRealtimeEvent: RealtimeSSEEvent?
+    @Published var realtimeRevision: Int = 0
+    private var realtimeClient: TelefamRealtimeSSEClient?
     private let sessionStore: KeychainSessionStore
     private let baseURL: URL
     private let monitor = NWPathMonitor()
@@ -126,6 +130,7 @@ final class TelefamAuthClient: ObservableObject {
                     _ = await self.refreshIfNeeded(minRemainingSeconds: 300)
                     await self.flushPendingContactsIfNeeded(ownerUserId: active.userId)
                     await self.flushPendingProfileIfNeeded(ownerUserId: active.userId)
+                    await self.flushPendingSocialSafetyIfNeeded(ownerUserId: active.userId)
                 }
             }
         }
@@ -194,10 +199,28 @@ final class TelefamAuthClient: ObservableObject {
         return await task.value
     }
 
+    func startRealtimeStream() {
+        guard realtimeClient == nil else { return }
+        let client = TelefamRealtimeSSEClient(baseURL: baseURL, sessionStore: sessionStore)
+        realtimeClient = client
+        client.start { [weak self] event in
+            guard let self else { return }
+            self.lastRealtimeEvent = event
+            self.realtimeRevision &+= 1
+        }
+    }
+
+    func stopRealtimeStream() {
+        realtimeClient?.stop()
+        realtimeClient = nil
+    }
+
     func logout() async {
+        stopRealtimeStream()
         if let current = sessionStore.loadSession() {
             contactsCache.clearForUser(ownerUserId: current.userId)
             ownerProfileStore.clearUser(ownerUserId: current.userId)
+            visitedProfileCache.clearUser(ownerUserId: current.userId)
             if isOnline {
                 let _: Result<[String: String], AuthErrorKind> = await post(
                     path: "v1/auth/logout",
@@ -616,6 +639,270 @@ final class TelefamAuthClient: ObservableObject {
         }
         req.httpBody = bodyData
         return await execute(req)
+    }
+
+    func fetchPublicUserProfile(
+        ownerUserId: String,
+        route: UserProfileRoute
+    ) async -> Result<PublicProfileDTO, AuthErrorKind> {
+        let cached = route.userId.flatMap {
+            visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: $0)
+        }
+        guard isOnline else {
+            return cached.map { .success($0) } ?? .failure(.noInternet)
+        }
+        let path: String
+        if let uid = route.userId, !uid.isEmpty {
+            guard let validUuid = UUID(uuidString: uid.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return .failure(.serverMasked)
+            }
+            path = "v1/users/\(validUuid.uuidString.lowercased())"
+        } else if let uname = route.username, !uname.isEmpty {
+            let clean = UserProfileSafetyValidator.sanitizeUsername(uname)
+            guard UserProfileSafetyValidator.isValidUsername(clean) else {
+                return .failure(.serverMasked)
+            }
+            path = "v1/users/by-username/\(clean)"
+        } else {
+            return .failure(.serverMasked)
+        }
+        let res: Result<PublicProfileDTO, AuthErrorKind> = await request(
+            method: "GET",
+            path: path,
+            queryItems: nil,
+            bodyData: nil,
+            authenticated: true
+        )
+        if case .success(let profile) = res {
+            visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: profile)
+        }
+        return res
+    }
+
+    func fetchUserConnections(
+        targetUserId: String,
+        kind: SocialListKind,
+        limit: Int = 30,
+        offset: Int = 0
+    ) async -> Result<ContactsListResponseDTO, AuthErrorKind> {
+        guard isOnline else { return .failure(.noInternet) }
+        guard let validUuid = UUID(uuidString: targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return .failure(.serverMasked)
+        }
+        return await request(
+            method: "GET",
+            path: "v1/users/\(validUuid.uuidString.lowercased())/connections",
+            queryItems: [
+                URLQueryItem(name: "type", value: kind.rawValue),
+                URLQueryItem(name: "limit", value: "\(min(max(limit, 1), 50))"),
+                URLQueryItem(name: "offset", value: "\(max(offset, 0))")
+            ],
+            bodyData: nil,
+            authenticated: true
+        )
+    }
+
+    func setNickname(
+        ownerUserId: String,
+        targetUserId: String,
+        rawNickname: String
+    ) async -> Result<String?, AuthErrorKind> {
+        let cleaned = UserProfileSafetyValidator.sanitizeNickname(rawNickname)
+        guard isOnline else {
+            visitedProfileCache.enqueueAction(
+                ownerUserId: ownerUserId,
+                action: PendingSocialSafetyAction(
+                    id: UUID().uuidString,
+                    targetUserId: targetUserId,
+                    type: cleaned.isEmpty ? "NICKNAME_CLEAR" : "NICKNAME_SET",
+                    value: cleaned,
+                    createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+                )
+            )
+            if var cached = visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: targetUserId) {
+                cached.nickname = cleaned.isEmpty ? nil : cleaned
+                visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: cached)
+            }
+            return .success(cleaned.isEmpty ? nil : cleaned)
+        }
+        guard let validUuid = UUID(uuidString: targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return .failure(.serverMasked)
+        }
+        if cleaned.isEmpty {
+            let res: Result<NicknameUpdateResponseDTO, AuthErrorKind> = await request(
+                method: "DELETE",
+                path: "v1/users/\(validUuid.uuidString.lowercased())/nickname",
+                queryItems: nil,
+                bodyData: nil,
+                authenticated: true
+            )
+            if case .success = res,
+               var cached = visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: targetUserId) {
+                cached.nickname = nil
+                visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: cached)
+            }
+            return res.map { _ in nil }
+        }
+        let body = try? JSONEncoder().encode(["nickname": cleaned])
+        let res: Result<NicknameUpdateResponseDTO, AuthErrorKind> = await request(
+            method: "PUT",
+            path: "v1/users/\(validUuid.uuidString.lowercased())/nickname",
+            queryItems: nil,
+            bodyData: body,
+            authenticated: true
+        )
+        if case .success(let dto) = res,
+           var cached = visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: targetUserId) {
+            cached.nickname = dto.nickname
+            visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: cached)
+        }
+        return res.map { $0.nickname }
+    }
+
+    func setUserBlocked(
+        ownerUserId: String,
+        targetUserId: String,
+        block: Bool
+    ) async -> Result<Bool, AuthErrorKind> {
+        guard isOnline else {
+            visitedProfileCache.enqueueAction(
+                ownerUserId: ownerUserId,
+                action: PendingSocialSafetyAction(
+                    id: UUID().uuidString,
+                    targetUserId: targetUserId,
+                    type: block ? "BLOCK" : "UNBLOCK",
+                    value: "",
+                    createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+                )
+            )
+            if var cached = visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: targetUserId) {
+                cached.isBlockedByViewer = block
+                if block {
+                    cached.relationship = "none"
+                    cached.bio = ""
+                    cached.backgroundPhotos = []
+                }
+                visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: cached)
+            }
+            return .success(block)
+        }
+        guard let validUuid = UUID(uuidString: targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return .failure(.serverMasked)
+        }
+        let res: Result<BlockMutationResponseDTO, AuthErrorKind> = await request(
+            method: block ? "POST" : "DELETE",
+            path: "v1/users/\(validUuid.uuidString.lowercased())/block",
+            queryItems: nil,
+            bodyData: nil,
+            authenticated: true
+        )
+        if case .success(let dto) = res,
+           var cached = visitedProfileCache.getProfile(ownerUserId: ownerUserId, targetUserId: targetUserId) {
+            cached.isBlockedByViewer = dto.blocked
+            cached.followersCount = dto.followersCount
+            cached.followingCount = dto.followingCount
+            if dto.blocked {
+                cached.relationship = "none"
+                cached.bio = ""
+                cached.backgroundPhotos = []
+            }
+            visitedProfileCache.upsertProfile(ownerUserId: ownerUserId, profile: cached)
+        }
+        return res.map { $0.blocked }
+    }
+
+    func flushPendingSocialSafetyIfNeeded(ownerUserId: String) async {
+        guard isOnline, !ownerUserId.isEmpty else { return }
+        let pending = visitedProfileCache.pendingActions(ownerUserId: ownerUserId)
+        for item in pending {
+            guard let validUuid = UUID(uuidString: item.targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                visitedProfileCache.removeAction(ownerUserId: ownerUserId, id: item.id)
+                continue
+            }
+            let target = validUuid.uuidString.lowercased()
+            switch item.type {
+            case "NICKNAME_SET":
+                let body = try? JSONEncoder().encode(["nickname": item.value])
+                let res: Result<NicknameUpdateResponseDTO, AuthErrorKind> = await request(
+                    method: "PUT",
+                    path: "v1/users/\(target)/nickname",
+                    queryItems: nil,
+                    bodyData: body,
+                    authenticated: true,
+                    idempotencyKey: item.id
+                )
+                if case .failure(.noInternet) = res { return }
+                if case .failure(.rateLimited) = res { return }
+                visitedProfileCache.removeAction(ownerUserId: ownerUserId, id: item.id)
+            case "NICKNAME_CLEAR":
+                let res: Result<NicknameUpdateResponseDTO, AuthErrorKind> = await request(
+                    method: "DELETE",
+                    path: "v1/users/\(target)/nickname",
+                    queryItems: nil,
+                    bodyData: nil,
+                    authenticated: true,
+                    idempotencyKey: item.id
+                )
+                if case .failure(.noInternet) = res { return }
+                if case .failure(.rateLimited) = res { return }
+                visitedProfileCache.removeAction(ownerUserId: ownerUserId, id: item.id)
+            case "BLOCK", "UNBLOCK":
+                let res: Result<BlockMutationResponseDTO, AuthErrorKind> = await request(
+                    method: item.type == "BLOCK" ? "POST" : "DELETE",
+                    path: "v1/users/\(target)/block",
+                    queryItems: nil,
+                    bodyData: nil,
+                    authenticated: true,
+                    idempotencyKey: item.id
+                )
+                if case .failure(.noInternet) = res { return }
+                if case .failure(.rateLimited) = res { return }
+                visitedProfileCache.removeAction(ownerUserId: ownerUserId, id: item.id)
+            default:
+                visitedProfileCache.removeAction(ownerUserId: ownerUserId, id: item.id)
+            }
+        }
+    }
+
+    func lookupUsername(_ rawUsername: String) async -> Result<UsernameLookupResponseDTO, AuthErrorKind> {
+        guard isOnline else { return .failure(.noInternet) }
+        let cleaned = UserProfileSafetyValidator.sanitizeUsername(rawUsername)
+        return await request(
+            method: "GET",
+            path: "v1/users/lookup/username",
+            queryItems: [URLQueryItem(name: "username", value: cleaned)],
+            bodyData: nil,
+            authenticated: true
+        )
+    }
+
+    func submitUserReport(
+        targetUserId: String,
+        reason: ReportReasonOption,
+        impersonatedUsername: String?,
+        details: String,
+        idempotencyKey: String
+    ) async -> Result<ReportUserResponseDTO, AuthErrorKind> {
+        guard isOnline else { return .failure(.noInternet) }
+        guard let validUuid = UUID(uuidString: targetUserId.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return .failure(.serverMasked)
+        }
+        let payload = ReportUserRequestDTO(
+            reason: reason.rawValue,
+            impersonatedUsername: impersonatedUsername.map { UserProfileSafetyValidator.sanitizeUsername($0) },
+            details: UserProfileSafetyValidator.sanitizeDetails(details)
+        )
+        guard let encoded = try? JSONEncoder().encode(payload) else {
+            return .failure(.serverMasked)
+        }
+        return await request(
+            method: "POST",
+            path: "v1/users/\(validUuid.uuidString.lowercased())/report",
+            queryItems: nil,
+            bodyData: encoded,
+            authenticated: true,
+            idempotencyKey: idempotencyKey
+        )
     }
 
     private func execute<T: Decodable>(_ req: URLRequest, allowAuthRetry: Bool = true) async -> Result<T, AuthErrorKind> {

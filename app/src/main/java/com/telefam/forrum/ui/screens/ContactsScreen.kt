@@ -99,6 +99,7 @@ fun ContactsScreen(
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
     onToggleFollow: (ContactUser) -> Unit,
+    onUserClick: (ContactUser) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -464,6 +465,7 @@ fun ContactsScreen(
                                             isDark = isDark,
                                             mutedText = mutedText,
                                             isBusy = user.userId in uiState.followPendingUserIds,
+                                            onUserClick = { onUserClick(user) },
                                             onFollowClick = { onToggleFollow(user) }
                                         )
                                     }
@@ -624,6 +626,7 @@ private fun ContactUserRow(
     isDark: Boolean,
     mutedText: Color,
     isBusy: Boolean,
+    onUserClick: () -> Unit,
     onFollowClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -634,7 +637,9 @@ private fun ContactUserRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onUserClick)
+            .padding(vertical = 4.dp, horizontal = 2.dp)
             .testTag("contact_row_${user.userId}"),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -675,16 +680,30 @@ private fun ContactUserRow(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.Center
         ) {
-            Text(
-                text = user.displayName,
-                style = MaterialTheme.typography.bodyLarge.copy(
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Medium
-                ),
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = user.effectiveDisplayName,
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (!user.nickname.isNullOrBlank()) {
+                    Icon(
+                        imageVector = LucideIcons.Tag,
+                        contentDescription = "Private nickname",
+                        tint = mutedText,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = "@${user.username}",

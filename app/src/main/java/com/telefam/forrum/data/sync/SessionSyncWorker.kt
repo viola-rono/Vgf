@@ -56,6 +56,10 @@ class SessionSyncWorker(
                         if (profileStore.pendingMutations(userId).isNotEmpty()) {
                             com.telefam.forrum.data.profile.OwnerProfileSyncWorker.enqueueConnectedSync(applicationContext)
                         }
+                        val socialStore = com.telefam.forrum.data.profile.UserProfileLocalStore(applicationContext)
+                        if (socialStore.pendingMutations(userId).isNotEmpty()) {
+                            com.telefam.forrum.data.profile.SocialSafetySyncWorker.enqueueConnectedSync(applicationContext)
+                        }
                     }
                 }
                 Result.success()

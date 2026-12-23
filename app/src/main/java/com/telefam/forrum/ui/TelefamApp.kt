@@ -49,9 +49,11 @@ fun TelefamApp(
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(window, view)
-            val onCrimsonWave = uiState.destination == TelefamDestination.Home &&
-                uiState.headerDestination == null &&
-                uiState.selectedTab == MainTab.PROFILE
+            val onCrimsonWave = uiState.destination == TelefamDestination.Home && (
+                uiState.profileStack.isNotEmpty() || (
+                    uiState.headerDestination == null && uiState.selectedTab == MainTab.PROFILE
+                )
+            )
             controller.isAppearanceLightStatusBars = if (onCrimsonWave) false else !isDark
             controller.isAppearanceLightNavigationBars = !isDark
         }
@@ -133,7 +135,40 @@ fun TelefamApp(
                     onCancelBackgroundCrop = viewModel::cancelBackgroundCrop,
                     onApplyBackgroundCrop = viewModel::applyBackgroundCrop,
                     onDeleteBackground = viewModel::deleteBackgroundPhoto,
-                    onMoveBackground = viewModel::moveBackgroundPhoto
+                    onMoveBackground = viewModel::moveBackgroundPhoto,
+                    onOpenUserProfile = viewModel::openUserProfile,
+                    onNavigateBackUserProfile = viewModel::navigateBackFromUserProfile,
+                    onRefreshVisitedProfile = viewModel::refreshActiveVisitedProfile,
+                    onToggleFollowVisited = viewModel::toggleFollowVisitedProfile,
+                    onOpenSocialList = { type ->
+                        val visited = uiState.activeVisitedProfile
+                        if (visited != null) {
+                            viewModel.openSocialListSheet(
+                                targetUserId = visited.userId,
+                                targetDisplayName = visited.effectiveDisplayName,
+                                type = type,
+                                isOwnerProfile = false
+                            )
+                        }
+                    },
+                    onShowTransientMessage = viewModel::showTransientMessage,
+                    onSaveVisitedNickname = viewModel::saveVisitedNickname,
+                    onClearVisitedNickname = viewModel::clearVisitedNickname,
+                    onSetVisitedBlocked = viewModel::setVisitedUserBlocked,
+                    onSelectSocialListTab = viewModel::selectSocialListTab,
+                    onRefreshSocialList = viewModel::refreshSocialListSheet,
+                    onLoadMoreSocialList = viewModel::loadMoreSocialListSheet,
+                    onToggleFollowInSocialList = viewModel::toggleFollowInSocialList,
+                    onDismissSocialList = viewModel::closeSocialListSheet,
+                    onOpenReportDialog = viewModel::openReportDialog,
+                    onSelectReportReason = viewModel::selectReportReason,
+                    onReportImpersonatedChanged = viewModel::onReportImpersonatedUsernameChanged,
+                    onVerifyReportImpersonated = viewModel::verifyReportImpersonatedUsername,
+                    onReportDetailsChanged = viewModel::onReportDetailsChanged,
+                    onAdvanceReportStep = viewModel::advanceReportStep,
+                    onBackReportStep = viewModel::backReportStep,
+                    onSubmitReport = viewModel::submitReport,
+                    onDismissReport = viewModel::closeReportDialog
                 )
             }
         }

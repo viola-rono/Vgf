@@ -40,9 +40,25 @@ import com.telefam.forrum.data.profile.ProfileSaveResult
 import com.telefam.forrum.data.profile.ProfileSecurityUtil
 import com.telefam.forrum.data.profile.ProfileValidationError
 import com.telefam.forrum.data.profile.ProfileValidator
+import com.telefam.forrum.data.profile.ReportDialogState
+import com.telefam.forrum.data.profile.ReportReason
+import com.telefam.forrum.data.profile.ReportStep
+import com.telefam.forrum.data.profile.ReportSubmitResult
+import com.telefam.forrum.data.profile.SocialConnectionsResult
+import com.telefam.forrum.data.profile.SocialListSheetState
+import com.telefam.forrum.data.profile.SocialListType
+import com.telefam.forrum.data.profile.SocialSafetySyncWorker
+import com.telefam.forrum.data.profile.UserProfileFetchResult
+import com.telefam.forrum.data.profile.UserProfileLocalStore
+import com.telefam.forrum.data.profile.UserProfileRepository
+import com.telefam.forrum.data.profile.UserProfileRoute
+import com.telefam.forrum.data.profile.UserProfileValidator
+import com.telefam.forrum.data.profile.VisitedUserProfile
 import com.telefam.forrum.data.profile.toCachedBackgroundPhoto
 import com.telefam.forrum.data.profile.toCachedOwnerProfile
 import com.telefam.forrum.data.network.UpdateProfileRequest
+import com.telefam.forrum.data.realtime.RealtimeSocialEvent
+import com.telefam.forrum.data.realtime.TelefamRealtimeClient
 import com.telefam.forrum.data.sync.SessionSyncWorker
 import com.telefam.forrum.ui.theme.ThemeMode
 import android.graphics.BitmapFactory
@@ -148,7 +164,16 @@ data class TelefamUiState(
     val ownerProfileError: AuthErrorKind? = null,
     val pendingBgCropBitmap: Bitmap? = null,
     val isEditingExistingProfile: Boolean = false,
-    val isSigningOut: Boolean = false
+    val isSigningOut: Boolean = false,
+    val profileStack: List<UserProfileRoute> = emptyList(),
+    val activeVisitedProfile: VisitedUserProfile? = null,
+    val isVisitedProfileLoading: Boolean = false,
+    val isVisitedProfileOffline: Boolean = false,
+    val visitedProfileError: String? = null,
+    val isVisitedFollowPending: Boolean = false,
+    val socialListSheet: SocialListSheetState? = null,
+    val reportDialog: ReportDialogState? = null,
+    val transientMessage: String? = null
 ) {
     val isAuthBusy: Boolean
         get() = isSendingOtp || isGoogleLoading || isVerifyingOtp
@@ -175,6 +200,13 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         localStore = contactsLocalStore,
         networkMonitor = networkMonitor
     )
+    private val userProfileLocalStore = UserProfileLocalStore(application)
+    private val userProfileRepository = UserProfileRepository(
+        authApi = apiClient.authApi,
+        localStore = userProfileLocalStore,
+        allowHttpInDebug = com.example.BuildConfig.DEBUG
+    )
+    private val realtimeClient = TelefamRealtimeClient(sessionStore)
     private val googleSignInHelper = GoogleSignInHelper()
     private val imageDownloadClient = okhttp3.OkHttpClient.Builder()
         .followRedirects(false)
@@ -196,11 +228,16 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     private var usernameCheckJob: Job? = null
     private var contactsSearchJob: Job? = null
     private var contactsFetchJob: Job? = null
+    private var visitedProfileJob: Job? = null
+    private var socialListJob: Job? = null
+    private var realtimeJob: Job? = null
+    private var toastClearJob: Job? = null
 
     init {
         networkMonitor.start()
         observePreferencesAndSession()
         observeConnectivity()
+        observeRealtimeEvents()
         bootstrapApp()
     }
 
@@ -238,6 +275,7 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                         SessionSyncWorker.enqueueImmediateConnectedSync(getApplication())
                         ContactsSyncWorker.enqueueConnectedSync(getApplication())
                         OwnerProfileSyncWorker.enqueueConnectedSync(getApplication())
+                        SocialSafetySyncWorker.enqueueConnectedSync(getApplication())
                         if (_uiState.value.headerDestination == HeaderDestination.CONTACTS &&
                             !_uiState.value.contactsTab.isComingSoon
                         ) {
@@ -245,6 +283,9 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                         }
                         if (_uiState.value.selectedTab == MainTab.PROFILE) {
                             refreshOwnerProfile(isPullToRefresh = false)
+                        }
+                        if (_uiState.value.profileStack.isNotEmpty()) {
+                            refreshActiveVisitedProfile()
                         }
                     }
                     repository.refreshIfNeeded()
@@ -576,6 +617,693 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openFollowersOrFollowing(tab: ContactsTab) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val listType = when (tab) {
+            ContactsTab.FOLLOWERS -> SocialListType.FOLLOWERS
+            ContactsTab.FOLLOWING -> SocialListType.FOLLOWING
+            else -> SocialListType.FOLLOWERS
+        }
+        openSocialListSheet(
+            targetUserId = ownerId,
+            targetDisplayName = _uiState.value.ownerDisplayName.ifBlank { "My Profile" },
+            type = listType,
+            isOwnerProfile = true
+        )
+    }
+
+    fun showTransientMessage(message: String) {
+        toastClearJob?.cancel()
+        _uiState.update { it.copy(transientMessage = message) }
+        toastClearJob = viewModelScope.launch {
+            delay(2_200L)
+            _uiState.update { it.copy(transientMessage = null) }
+        }
+    }
+
+    fun openUserProfile(contact: ContactUser) {
+        openUserProfileRoute(
+            UserProfileRoute(
+                userId = contact.userId,
+                username = contact.username,
+                seedDisplayName = contact.effectiveDisplayName,
+                seedAvatarUrl = contact.avatarUrl,
+                seedNickname = contact.nickname
+            )
+        )
+    }
+
+    fun openUserProfileRoute(route: UserProfileRoute) {
+        val ownerId = sessionStore.currentSession()?.userId
+        val ownerUsername = _uiState.value.ownerUsername
+        // Tapping self always navigates cleanly to Owner Profile tab.
+        if ((!ownerId.isNullOrBlank() && route.userId == ownerId) ||
+            (!ownerUsername.isBlank() && route.username.equals(ownerUsername, ignoreCase = true))
+        ) {
+            _uiState.update {
+                it.copy(
+                    profileStack = emptyList(),
+                    activeVisitedProfile = null,
+                    socialListSheet = null,
+                    headerDestination = null,
+                    selectedTab = MainTab.PROFILE
+                )
+            }
+            return
+        }
+
+        if (!UserProfileValidator.shouldPushRoute(_uiState.value.profileStack, ownerId, ownerUsername, route)) {
+            return
+        }
+        val cached = ownerId?.let { userProfileRepository.getCachedProfile(it, route) }
+        _uiState.update {
+            it.copy(
+                socialListSheet = null,
+                profileStack = it.profileStack + route,
+                activeVisitedProfile = cached,
+                isVisitedProfileLoading = true,
+                isVisitedProfileOffline = false,
+                visitedProfileError = null
+            )
+        }
+        fetchVisitedProfile(route)
+    }
+
+    fun navigateBackFromUserProfile() {
+        visitedProfileJob?.cancel()
+        val stack = _uiState.value.profileStack
+        if (stack.isEmpty()) return
+        val popped = stack.dropLast(1)
+        val nextTop = popped.lastOrNull()
+        val ownerId = sessionStore.currentSession()?.userId
+        if (nextTop == null) {
+            _uiState.update {
+                it.copy(
+                    profileStack = emptyList(),
+                    activeVisitedProfile = null,
+                    isVisitedProfileLoading = false,
+                    isVisitedProfileOffline = false,
+                    visitedProfileError = null,
+                    socialListSheet = null,
+                    reportDialog = null
+                )
+            }
+        } else {
+            val cached = ownerId?.let { userProfileRepository.getCachedProfile(it, nextTop) }
+            _uiState.update {
+                it.copy(
+                    profileStack = popped,
+                    activeVisitedProfile = cached,
+                    isVisitedProfileLoading = cached == null,
+                    isVisitedProfileOffline = false,
+                    visitedProfileError = null
+                )
+            }
+            fetchVisitedProfile(nextTop)
+        }
+    }
+
+    fun refreshActiveVisitedProfile() {
+        val top = _uiState.value.profileStack.lastOrNull() ?: return
+        _uiState.update { it.copy(isVisitedProfileLoading = true, visitedProfileError = null) }
+        fetchVisitedProfile(top)
+    }
+
+    private fun fetchVisitedProfile(route: UserProfileRoute) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        visitedProfileJob?.cancel()
+        visitedProfileJob = viewModelScope.launch {
+            when (val res = userProfileRepository.fetchProfile(ownerId, route)) {
+                is UserProfileFetchResult.Success -> {
+                    if (_uiState.value.profileStack.lastOrNull()?.matches(route) == true) {
+                        _uiState.update {
+                            it.copy(
+                                activeVisitedProfile = res.profile,
+                                isVisitedProfileLoading = false,
+                                isVisitedProfileOffline = false,
+                                visitedProfileError = null
+                            )
+                        }
+                    }
+                }
+                is UserProfileFetchResult.BlockedByTarget -> {
+                    _uiState.update {
+                        it.copy(
+                            activeVisitedProfile = VisitedUserProfile(
+                                userId = res.targetUserId,
+                                displayName = "",
+                                username = route.username.orEmpty(),
+                                isBlockedByTarget = true
+                            ),
+                            isVisitedProfileLoading = false,
+                            isVisitedProfileOffline = false,
+                            visitedProfileError = null
+                        )
+                    }
+                }
+                UserProfileFetchResult.NotFound -> {
+                    _uiState.update {
+                        it.copy(
+                            isVisitedProfileLoading = false,
+                            visitedProfileError = "Profile unavailable"
+                        )
+                    }
+                }
+                is UserProfileFetchResult.Offline -> {
+                    _uiState.update {
+                        it.copy(
+                            activeVisitedProfile = res.cached ?: it.activeVisitedProfile,
+                            isVisitedProfileLoading = false,
+                            isVisitedProfileOffline = true,
+                            visitedProfileError = null
+                        )
+                    }
+                }
+                is UserProfileFetchResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            activeVisitedProfile = res.cached ?: it.activeVisitedProfile,
+                            isVisitedProfileLoading = false,
+                            visitedProfileError = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleFollowVisitedProfile() {
+        val target = _uiState.value.activeVisitedProfile ?: return
+        if (_uiState.value.isVisitedFollowPending || target.isBlockedByViewer || target.isBlockedByTarget) return
+        val contact = ContactUser(
+            userId = target.userId,
+            displayName = target.displayName,
+            username = target.username,
+            avatarUrl = target.avatarUrl,
+            avatarExpiresAtEpochSec = target.avatarExpiresAtEpochSec,
+            relationship = target.relationship,
+            nickname = target.nickname
+        )
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val action = target.relationshipState.nextAction()
+        val optimistic = target.relationshipState.applyOptimistic(action)
+        val delta = if (action == com.telefam.forrum.data.contacts.FollowAction.FOLLOW) 1L else -1L
+        _uiState.update {
+            it.copy(
+                isVisitedFollowPending = true,
+                activeVisitedProfile = target.copy(
+                    relationship = optimistic.wireValue,
+                    followersCount = (target.followersCount + delta).coerceAtLeast(0L)
+                )
+            )
+        }
+        viewModelScope.launch {
+            when (val res = contactsRepository.toggleFollow(ownerId, contact)) {
+                is FollowToggleResult.Confirmed -> {
+                    _uiState.update { state ->
+                        val updated = state.activeVisitedProfile?.takeIf { it.userId == target.userId }
+                            ?.copy(relationship = res.relationship.wireValue)
+                        state.copy(
+                            isVisitedFollowPending = false,
+                            activeVisitedProfile = updated ?: state.activeVisitedProfile
+                        )
+                    }
+                    refreshActiveVisitedProfile()
+                }
+                is FollowToggleResult.QueuedOffline -> {
+                    _uiState.update { it.copy(isVisitedFollowPending = false) }
+                    showTransientMessage("Saved offline")
+                }
+                is FollowToggleResult.Rejected -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isVisitedFollowPending = false,
+                            activeVisitedProfile = target
+                        )
+                    }
+                    showTransientMessage("Action failed")
+                }
+            }
+        }
+    }
+
+    fun saveVisitedNickname(rawNickname: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val target = _uiState.value.activeVisitedProfile ?: return
+        val cleaned = UserProfileValidator.sanitizeNickname(rawNickname)
+        if (cleaned.isEmpty()) return
+        viewModelScope.launch {
+            val res = userProfileRepository.saveNickname(ownerId, target.userId, cleaned)
+            if (res.isSuccess) {
+                val nick = res.getOrNull()
+                _uiState.update { state ->
+                    state.copy(
+                        activeVisitedProfile = state.activeVisitedProfile?.takeIf { it.userId == target.userId }
+                            ?.copy(nickname = nick),
+                        contactsList = state.contactsList.map {
+                            if (it.userId == target.userId) it.copy(nickname = nick) else it
+                        }
+                    )
+                }
+                showTransientMessage("Nickname saved")
+            } else {
+                showTransientMessage("Failed to save")
+            }
+        }
+    }
+
+    fun clearVisitedNickname() {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val target = _uiState.value.activeVisitedProfile ?: return
+        viewModelScope.launch {
+            val res = userProfileRepository.saveNickname(ownerId, target.userId, "")
+            if (res.isSuccess) {
+                _uiState.update { state ->
+                    state.copy(
+                        activeVisitedProfile = state.activeVisitedProfile?.takeIf { it.userId == target.userId }
+                            ?.copy(nickname = null),
+                        contactsList = state.contactsList.map {
+                            if (it.userId == target.userId) it.copy(nickname = null) else it
+                        }
+                    )
+                }
+                showTransientMessage("Nickname removed")
+            }
+        }
+    }
+
+    fun setVisitedUserBlocked(block: Boolean) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val target = _uiState.value.activeVisitedProfile ?: return
+        viewModelScope.launch {
+            val res = userProfileRepository.setBlocked(ownerId, target.userId, block)
+            if (res.isSuccess) {
+                _uiState.update { state ->
+                    val existing = state.activeVisitedProfile?.takeIf { it.userId == target.userId }
+                    state.copy(
+                        activeVisitedProfile = existing?.copy(
+                            isBlockedByViewer = block,
+                            relationship = if (block) "none" else existing.relationship,
+                            bio = if (block) "" else existing.bio,
+                            backgroundPhotos = if (block) emptyList() else existing.backgroundPhotos
+                        ) ?: state.activeVisitedProfile,
+                        contactsList = if (block) state.contactsList.filterNot { it.userId == target.userId }
+                        else state.contactsList
+                    )
+                }
+                showTransientMessage(if (block) "Blocked" else "Unblocked")
+                if (!block) refreshActiveVisitedProfile()
+                refreshOwnerProfile(isPullToRefresh = false)
+            } else {
+                showTransientMessage("Action failed")
+            }
+        }
+    }
+
+    fun openSocialListSheet(
+        targetUserId: String,
+        targetDisplayName: String,
+        type: SocialListType,
+        isOwnerProfile: Boolean
+    ) {
+        _uiState.update {
+            it.copy(
+                socialListSheet = SocialListSheetState(
+                    targetUserId = targetUserId,
+                    targetDisplayName = targetDisplayName,
+                    isOwnerProfile = isOwnerProfile,
+                    activeType = type,
+                    isLoading = type != SocialListType.SUBSCRIBERS
+                )
+            )
+        }
+        if (type != SocialListType.SUBSCRIBERS) {
+            fetchSocialConnections(offset = 0, append = false)
+        }
+    }
+
+    fun selectSocialListTab(type: SocialListType) {
+        val current = _uiState.value.socialListSheet ?: return
+        if (current.activeType == type) return
+        _uiState.update {
+            it.copy(
+                socialListSheet = current.copy(
+                    activeType = type,
+                    items = emptyList(),
+                    isLoading = type != SocialListType.SUBSCRIBERS,
+                    hasMore = false,
+                    nextOffset = 0,
+                    errorMessage = null,
+                    isOffline = false
+                )
+            )
+        }
+        if (type != SocialListType.SUBSCRIBERS) {
+            fetchSocialConnections(offset = 0, append = false)
+        }
+    }
+
+    fun refreshSocialListSheet() {
+        val current = _uiState.value.socialListSheet ?: return
+        if (current.activeType == SocialListType.SUBSCRIBERS) return
+        _uiState.update { it.copy(socialListSheet = current.copy(isLoading = true, errorMessage = null, isOffline = false)) }
+        fetchSocialConnections(offset = 0, append = false)
+    }
+
+    fun loadMoreSocialListSheet() {
+        val current = _uiState.value.socialListSheet ?: return
+        if (!current.hasMore || current.isLoadingMore || current.isLoading || current.activeType == SocialListType.SUBSCRIBERS) return
+        _uiState.update { it.copy(socialListSheet = current.copy(isLoadingMore = true)) }
+        fetchSocialConnections(offset = current.nextOffset, append = true)
+    }
+
+    fun closeSocialListSheet() {
+        socialListJob?.cancel()
+        _uiState.update { it.copy(socialListSheet = null) }
+    }
+
+    private fun fetchSocialConnections(offset: Int, append: Boolean) {
+        val sheet = _uiState.value.socialListSheet ?: return
+        socialListJob?.cancel()
+        socialListJob = viewModelScope.launch {
+            when (val res = userProfileRepository.fetchConnections(sheet.targetUserId, sheet.activeType, limit = 30, offset = offset)) {
+                is SocialConnectionsResult.Success -> {
+                    _uiState.update { state ->
+                        val active = state.socialListSheet ?: return@update state
+                        if (active.targetUserId != sheet.targetUserId || active.activeType != sheet.activeType) return@update state
+                        val combined = if (append) {
+                            (active.items + res.items).distinctBy { it.userId }
+                        } else {
+                            res.items
+                        }
+                        state.copy(
+                            socialListSheet = active.copy(
+                                items = combined,
+                                isLoading = false,
+                                isLoadingMore = false,
+                                hasMore = res.hasMore,
+                                nextOffset = res.nextOffset ?: combined.size,
+                                isOffline = false,
+                                errorMessage = null
+                            )
+                        )
+                    }
+                }
+                SocialConnectionsResult.Unavailable -> {
+                    _uiState.update { state ->
+                        state.copy(socialListSheet = state.socialListSheet?.copy(isLoading = false, isLoadingMore = false, errorMessage = "Unavailable"))
+                    }
+                }
+                SocialConnectionsResult.Offline -> {
+                    _uiState.update { state ->
+                        state.copy(socialListSheet = state.socialListSheet?.copy(isLoading = false, isLoadingMore = false, isOffline = true))
+                    }
+                }
+                is SocialConnectionsResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(socialListSheet = state.socialListSheet?.copy(isLoading = false, isLoadingMore = false, errorMessage = res.message))
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleFollowInSocialList(user: ContactUser) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val sheet = _uiState.value.socialListSheet ?: return
+        if (user.userId in sheet.pendingFollowIds) return
+        val action = user.relationshipState.nextAction()
+        val optimistic = user.relationshipState.applyOptimistic(action)
+        _uiState.update { state ->
+            val active = state.socialListSheet ?: return@update state
+            state.copy(
+                socialListSheet = active.copy(
+                    pendingFollowIds = active.pendingFollowIds + user.userId,
+                    items = active.items.map { if (it.userId == user.userId) it.copy(relationship = optimistic.wireValue) else it }
+                )
+            )
+        }
+        viewModelScope.launch {
+            when (val res = contactsRepository.toggleFollow(ownerId, user)) {
+                is FollowToggleResult.Confirmed -> {
+                    _uiState.update { state ->
+                        val active = state.socialListSheet ?: return@update state
+                        state.copy(
+                            socialListSheet = active.copy(
+                                pendingFollowIds = active.pendingFollowIds - user.userId,
+                                items = active.items.map { if (it.userId == user.userId) it.copy(relationship = res.relationship.wireValue) else it }
+                            )
+                        )
+                    }
+                    refreshOwnerProfile(isPullToRefresh = false)
+                }
+                is FollowToggleResult.QueuedOffline -> {
+                    _uiState.update { state ->
+                        state.copy(socialListSheet = state.socialListSheet?.copy(pendingFollowIds = state.socialListSheet.pendingFollowIds - user.userId))
+                    }
+                    showTransientMessage("Saved offline")
+                }
+                is FollowToggleResult.Rejected -> {
+                    _uiState.update { state ->
+                        val active = state.socialListSheet ?: return@update state
+                        state.copy(
+                            socialListSheet = active.copy(
+                                pendingFollowIds = active.pendingFollowIds - user.userId,
+                                items = active.items.map { if (it.userId == user.userId) user else it }
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openReportDialog() {
+        val target = _uiState.value.activeVisitedProfile ?: return
+        _uiState.update {
+            it.copy(
+                reportDialog = ReportDialogState(
+                    targetUserId = target.userId,
+                    targetDisplayName = target.effectiveDisplayName,
+                    targetUsername = target.username,
+                    idempotencyKey = UUID.randomUUID().toString()
+                )
+            )
+        }
+    }
+
+    fun selectReportReason(reason: ReportReason) {
+        val nextStep = if (reason == ReportReason.IMPERSONATION) {
+            ReportStep.IMPERSONATION_USERNAME
+        } else {
+            ReportStep.DETAILS
+        }
+        _uiState.update { state ->
+            state.copy(
+                reportDialog = state.reportDialog?.copy(
+                    selectedReason = reason,
+                    step = nextStep,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun onReportImpersonatedUsernameChanged(raw: String) {
+        val cleaned = raw.removePrefix("@").take(24)
+        _uiState.update { state ->
+            state.copy(
+                reportDialog = state.reportDialog?.copy(
+                    impersonatedUsername = cleaned,
+                    impersonatedLookupExists = null,
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun verifyReportImpersonatedUsername() {
+        val dialog = _uiState.value.reportDialog ?: return
+        if (!UserProfileValidator.isValidUsername(dialog.impersonatedUsername)) {
+            _uiState.update {
+                it.copy(reportDialog = dialog.copy(errorMessage = "Invalid @username"))
+            }
+            return
+        }
+        _uiState.update { it.copy(reportDialog = dialog.copy(isCheckingUsername = true, errorMessage = null)) }
+        viewModelScope.launch {
+            val exists = userProfileRepository.lookupUsernameExists(dialog.impersonatedUsername)
+            _uiState.update { state ->
+                state.copy(
+                    reportDialog = state.reportDialog?.copy(
+                        isCheckingUsername = false,
+                        impersonatedLookupExists = exists
+                    )
+                )
+            }
+        }
+    }
+
+    fun onReportDetailsChanged(raw: String) {
+        val sanitized = UserProfileValidator.sanitizeReportDetails(raw)
+        _uiState.update { state ->
+            state.copy(reportDialog = state.reportDialog?.copy(details = sanitized, errorMessage = null))
+        }
+    }
+
+    fun advanceReportStep() {
+        val dialog = _uiState.value.reportDialog ?: return
+        if (dialog.step == ReportStep.IMPERSONATION_USERNAME) {
+            if (!UserProfileValidator.isValidUsername(dialog.impersonatedUsername)) {
+                _uiState.update { it.copy(reportDialog = dialog.copy(errorMessage = "Invalid @username")) }
+                return
+            }
+            _uiState.update { it.copy(reportDialog = dialog.copy(step = ReportStep.DETAILS, errorMessage = null)) }
+        }
+    }
+
+    fun backReportStep() {
+        val dialog = _uiState.value.reportDialog ?: return
+        val prev = when (dialog.step) {
+            ReportStep.IMPERSONATION_USERNAME -> ReportStep.REASON
+            ReportStep.DETAILS -> if (dialog.selectedReason == ReportReason.IMPERSONATION) {
+                ReportStep.IMPERSONATION_USERNAME
+            } else ReportStep.REASON
+            else -> return
+        }
+        _uiState.update { it.copy(reportDialog = dialog.copy(step = prev, errorMessage = null)) }
+    }
+
+    fun submitReport() {
+        val dialog = _uiState.value.reportDialog ?: return
+        val reason = dialog.selectedReason ?: return
+        if (dialog.step == ReportStep.SUBMITTING) return
+        _uiState.update { it.copy(reportDialog = dialog.copy(step = ReportStep.SUBMITTING, errorMessage = null)) }
+        viewModelScope.launch {
+            when (
+                val res = userProfileRepository.submitReport(
+                    targetUserId = dialog.targetUserId,
+                    reason = reason,
+                    impersonatedUsername = dialog.impersonatedUsername,
+                    details = dialog.details,
+                    idempotencyKey = dialog.idempotencyKey
+                )
+            ) {
+                is ReportSubmitResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            reportDialog = state.reportDialog?.copy(
+                                step = ReportStep.SUCCESS,
+                                reportId = res.reportId
+                            )
+                        )
+                    }
+                }
+                ReportSubmitResult.Offline -> {
+                    _uiState.update { state ->
+                        state.copy(reportDialog = state.reportDialog?.copy(step = ReportStep.OFFLINE))
+                    }
+                }
+                is ReportSubmitResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            reportDialog = state.reportDialog?.copy(
+                                step = ReportStep.DETAILS,
+                                errorMessage = res.message
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeReportDialog() {
+        _uiState.update { it.copy(reportDialog = null) }
+    }
+
+    private fun observeRealtimeEvents() {
+        realtimeJob?.cancel()
+        realtimeJob = viewModelScope.launch {
+            realtimeClient.observeEvents().collect { evt ->
+                val ownerId = sessionStore.currentSession()?.userId
+                when (evt) {
+                    is RealtimeSocialEvent.CountsUpdated -> {
+                        if (evt.userId == ownerId) {
+                            _uiState.update {
+                                it.copy(
+                                    ownerFollowersCount = evt.followersCount,
+                                    ownerFollowingCount = evt.followingCount
+                                )
+                            }
+                        }
+                        _uiState.update { state ->
+                            val visited = state.activeVisitedProfile
+                            if (visited != null && visited.userId == evt.userId && !visited.isBlockedByViewer) {
+                                state.copy(
+                                    activeVisitedProfile = visited.copy(
+                                        followersCount = evt.followersCount,
+                                        followingCount = evt.followingCount,
+                                        subscribersCount = evt.subscribersCount
+                                    )
+                                )
+                            } else state
+                        }
+                    }
+                    is RealtimeSocialEvent.FollowChanged -> {
+                        if (evt.targetUserId == _uiState.value.activeVisitedProfile?.userId || evt.actorUserId == ownerId) {
+                            if (_uiState.value.profileStack.isNotEmpty()) refreshActiveVisitedProfile()
+                        }
+                        if (evt.actorUserId == ownerId || evt.targetUserId == ownerId) {
+                            refreshOwnerProfile(isPullToRefresh = false)
+                        }
+                    }
+                    is RealtimeSocialEvent.NicknameUpdated -> {
+                        _uiState.update { state ->
+                            state.copy(
+                                activeVisitedProfile = state.activeVisitedProfile?.takeIf { it.userId == evt.targetUserId }
+                                    ?.copy(nickname = evt.nickname),
+                                contactsList = state.contactsList.map {
+                                    if (it.userId == evt.targetUserId) it.copy(nickname = evt.nickname) else it
+                                }
+                            )
+                        }
+                    }
+                    is RealtimeSocialEvent.BlockChanged -> {
+                        val activeId = _uiState.value.activeVisitedProfile?.userId
+                        if (activeId == evt.targetUserId || activeId == evt.blockerId) {
+                            refreshActiveVisitedProfile()
+                        }
+                        refreshOwnerProfile(isPullToRefresh = false)
+                    }
+                    is RealtimeSocialEvent.ProfileUpdated,
+                    is RealtimeSocialEvent.BackgroundsUpdated -> {
+                        val targetId = when (evt) {
+                            is RealtimeSocialEvent.ProfileUpdated -> evt.userId
+                            is RealtimeSocialEvent.BackgroundsUpdated -> evt.userId
+                            else -> ""
+                        }
+                        if (targetId == _uiState.value.activeVisitedProfile?.userId) {
+                            refreshActiveVisitedProfile()
+                        }
+                        if (targetId == ownerId) {
+                            refreshOwnerProfile(isPullToRefresh = false)
+                        }
+                    }
+                    RealtimeSocialEvent.Reconnected -> {
+                        if (ownerId != null) {
+                            SocialSafetySyncWorker.enqueueConnectedSync(getApplication())
+                            ContactsSyncWorker.enqueueConnectedSync(getApplication())
+                        }
+                        if (_uiState.value.profileStack.isNotEmpty()) {
+                            refreshActiveVisitedProfile()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openOwnerContactsFallback(tab: ContactsTab) {
         val ownerId = sessionStore.currentSession()?.userId
         val cached = if (ownerId != null) {
             contactsRepository.loadCachedFiltered(
@@ -861,14 +1589,18 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
             SessionSyncWorker.cancelAll(getApplication())
             ContactsSyncWorker.cancel(getApplication())
             OwnerProfileSyncWorker.cancelAll(getApplication())
+            SocialSafetySyncWorker.cancel(getApplication())
             if (previousUserId != null) {
                 contactsLocalStore.clearForUser(previousUserId)
                 ownerProfileLocalStore.clearUser(previousUserId)
+                userProfileLocalStore.clearUser(previousUserId)
             }
             repository.logout()
             countdownJob?.cancel()
             contactsSearchJob?.cancel()
             contactsFetchJob?.cancel()
+            visitedProfileJob?.cancel()
+            socialListJob?.cancel()
             _uiState.update {
                 it.copy(
                     isSigningOut = false,
@@ -882,6 +1614,10 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                     otpError = null,
                     selectedTab = MainTab.HOME,
                     headerDestination = null,
+                    profileStack = emptyList(),
+                    activeVisitedProfile = null,
+                    socialListSheet = null,
+                    reportDialog = null,
                     contactsList = emptyList(),
                     contactsSearchQuery = "",
                     contactsError = null,
@@ -1771,6 +2507,10 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         usernameCheckJob?.cancel()
         contactsSearchJob?.cancel()
         contactsFetchJob?.cancel()
+        visitedProfileJob?.cancel()
+        socialListJob?.cancel()
+        realtimeJob?.cancel()
+        toastClearJob?.cancel()
         networkMonitor.stop()
         super.onCleared()
     }

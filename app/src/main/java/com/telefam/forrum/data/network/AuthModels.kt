@@ -112,7 +112,66 @@ data class ContactItemDto(
     val avatarUrl: String? = null,
     val avatarExpiresAtEpochSec: Long? = null,
     val relationship: String,
-    val isNearby: Boolean = false
+    val isNearby: Boolean = false,
+    val nickname: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class PublicProfileDto(
+    val userId: String,
+    val displayName: String = "",
+    val username: String = "",
+    val bio: String = "",
+    val avatarUrl: String? = null,
+    val avatarExpiresAtEpochSec: Long? = null,
+    val isVerified: Boolean = false,
+    val followersCount: Long = 0L,
+    val followingCount: Long = 0L,
+    val subscribersCount: Long = 0L,
+    val relationship: String = "none",
+    val nickname: String? = null,
+    val isBlockedByViewer: Boolean = false,
+    val isBlockedByTarget: Boolean = false,
+    val backgroundPhotos: List<ProfileBackgroundDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class NicknameUpdateRequest(
+    val nickname: String
+)
+
+@JsonClass(generateAdapter = true)
+data class NicknameUpdateResponse(
+    val targetUserId: String,
+    val nickname: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class BlockMutationResponse(
+    val targetUserId: String,
+    val blocked: Boolean,
+    val followersCount: Long = 0L,
+    val followingCount: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class ReportUserRequest(
+    val reason: String,
+    val impersonatedUsername: String? = null,
+    val details: String = ""
+)
+
+@JsonClass(generateAdapter = true)
+data class ReportUserResponse(
+    val reportId: String,
+    val status: String,
+    val deduplicated: Boolean = false
+)
+
+@JsonClass(generateAdapter = true)
+data class UsernameLookupResponse(
+    val username: String,
+    val exists: Boolean
 )
 
 @JsonClass(generateAdapter = true)

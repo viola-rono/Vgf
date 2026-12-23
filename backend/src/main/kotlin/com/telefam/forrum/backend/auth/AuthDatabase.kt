@@ -7,6 +7,7 @@ import com.telefam.forrum.backend.contacts.DiscoverySignals
 import com.telefam.forrum.backend.contacts.FollowAction
 import com.telefam.forrum.backend.contacts.RelationshipState
 import com.telefam.forrum.backend.security.CryptoService
+import com.telefam.forrum.backend.social.ReportReason
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import java.sql.Connection
@@ -99,7 +100,8 @@ data class ContactRecord(
     val avatarKey: String?,
     val relationship: RelationshipState,
     val isNearby: Boolean,
-    val mutualCount: Int
+    val mutualCount: Int,
+    val nickname: String? = null
 )
 
 data class ContactsPageRecord(
@@ -107,6 +109,76 @@ data class ContactsPageRecord(
     val nextOffset: Int?,
     val hasMore: Boolean
 )
+
+enum class SocialListType(val wireValue: String) {
+    FOLLOWERS("followers"),
+    FOLLOWING("following"),
+    SUBSCRIBERS("subscribers");
+
+    companion object {
+        fun fromWire(raw: String?): SocialListType? {
+            return when (raw?.trim()?.lowercase()) {
+                "followers" -> FOLLOWERS
+                "following" -> FOLLOWING
+                "subscribers" -> SUBSCRIBERS
+                else -> null
+            }
+        }
+    }
+}
+
+data class UserCountsRecord(
+    val followersCount: Long,
+    val followingCount: Long,
+    val subscribersCount: Long = 0L
+)
+
+data class PublicProfileRecord(
+    val userId: UUID,
+    val displayName: String,
+    val username: String,
+    val bio: String,
+    val avatarKey: String?,
+    val isVerified: Boolean,
+    val followersCount: Long,
+    val followingCount: Long,
+    val subscribersCount: Long,
+    val relationship: RelationshipState,
+    val nickname: String?,
+    val isBlockedByViewer: Boolean,
+    val isBlockedByTarget: Boolean,
+    val backgroundPhotos: List<ProfileBackgroundRecord>
+)
+
+sealed interface PublicProfileLookupResult {
+    data class Visible(val profile: PublicProfileRecord) : PublicProfileLookupResult
+    data class BlockedByViewer(val profile: PublicProfileRecord) : PublicProfileLookupResult
+    data class BlockedByTarget(val targetUserId: UUID) : PublicProfileLookupResult
+    data object NotFound : PublicProfileLookupResult
+}
+
+sealed interface NicknameMutationDecision {
+    data class Applied(val targetUserId: UUID, val nickname: String?) : NicknameMutationDecision
+    data object SelfActionNotAllowed : NicknameMutationDecision
+    data object TargetNotFoundOrUnavailable : NicknameMutationDecision
+}
+
+sealed interface BlockMutationDecision {
+    data class Applied(
+        val targetUserId: UUID,
+        val blocked: Boolean,
+        val actorCounts: UserCountsRecord,
+        val targetCounts: UserCountsRecord
+    ) : BlockMutationDecision
+    data object SelfActionNotAllowed : BlockMutationDecision
+    data object TargetNotFound : BlockMutationDecision
+}
+
+sealed interface ReportSubmitDecision {
+    data class Submitted(val reportId: UUID, val status: String, val deduplicated: Boolean) : ReportSubmitDecision
+    data object SelfActionNotAllowed : ReportSubmitDecision
+    data object TargetNotFound : ReportSubmitDecision
+}
 
 sealed interface FollowMutationDecision {
     data class Applied(
@@ -1162,6 +1234,7 @@ class AuthDatabase(
                 COALESCE(u.display_name, u.username) AS display_name,
                 u.username,
                 u.avatar_key,
+                nick.nickname AS viewer_nickname,
                 (my_follow.followee_id IS NOT NULL) AS i_follow,
                 (their_follow.follower_id IS NOT NULL) AS follows_me,
                 (
@@ -1187,6 +1260,8 @@ class AuthDatabase(
                 ON my_follow.follower_id = ? AND my_follow.followee_id = u.id
             LEFT JOIN user_follows their_follow
                 ON their_follow.follower_id = u.id AND their_follow.followee_id = ?
+            LEFT JOIN user_nicknames nick
+                ON nick.viewer_id = ? AND nick.target_id = u.id
             LEFT JOIN LATERAL (
                 SELECT COUNT(*)::int AS cnt
                 FROM user_follows uf2
@@ -1227,6 +1302,7 @@ class AuthDatabase(
             // joins and filters
             stmt.setObject(idx++, viewerId) // my_follow
             stmt.setObject(idx++, viewerId) // their_follow
+            stmt.setObject(idx++, viewerId) // user_nicknames
             stmt.setObject(idx++, viewerId) // u.id <> viewerId
             stmt.setObject(idx++, viewerId) // block check 1
             stmt.setObject(idx++, viewerId) // block check 2
@@ -1256,7 +1332,8 @@ class AuthDatabase(
                             avatarKey = rs.getString("avatar_key"),
                             relationship = relationship,
                             isNearby = rs.getBoolean("is_nearby"),
-                            mutualCount = rs.getInt("mutual_count")
+                            mutualCount = rs.getInt("mutual_count"),
+                            nickname = rs.getString("viewer_nickname")
                         )
                     )
                 }
@@ -1401,6 +1478,566 @@ class AuthDatabase(
         }
 
         FollowMutationDecision.Applied(targetUserId, resulting)
+    }
+
+    private fun readCounts(conn: Connection, userId: UUID): UserCountsRecord {
+        val followers = conn.prepareStatement(
+            """
+            SELECT COUNT(*)::bigint AS cnt
+            FROM user_follows uf
+            JOIN users u ON u.id = uf.follower_id
+            WHERE uf.followee_id = ?
+              AND u.is_active = TRUE
+              AND u.profile_completed = TRUE
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, userId)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong("cnt") else 0L }
+        }
+        val following = conn.prepareStatement(
+            """
+            SELECT COUNT(*)::bigint AS cnt
+            FROM user_follows uf
+            JOIN users u ON u.id = uf.followee_id
+            WHERE uf.follower_id = ?
+              AND u.is_active = TRUE
+              AND u.profile_completed = TRUE
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, userId)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong("cnt") else 0L }
+        }
+        return UserCountsRecord(
+            followersCount = followers,
+            followingCount = following,
+            subscribersCount = 0L
+        )
+    }
+
+    fun getCountsForUser(userId: UUID): UserCountsRecord = withAuthServiceTx { conn ->
+        readCounts(conn, userId)
+    }
+
+    fun getPublicUserProfile(viewerId: UUID, targetUserId: UUID): PublicProfileLookupResult = withAuthServiceTx { conn ->
+        loadPublicProfile(conn, viewerId, targetUserId)
+    }
+
+    fun getPublicUserProfileByUsername(viewerId: UUID, username: String): PublicProfileLookupResult = withAuthServiceTx { conn ->
+        val resolvedId = conn.prepareStatement(
+            """
+            SELECT id FROM users
+            WHERE LOWER(username) = LOWER(?)
+              AND is_active = TRUE
+              AND profile_completed = TRUE
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setString(1, username)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getObject("id", UUID::class.java) else null
+            }
+        } ?: return@withAuthServiceTx PublicProfileLookupResult.NotFound
+
+        loadPublicProfile(conn, viewerId, resolvedId)
+    }
+
+    private fun loadPublicProfile(conn: Connection, viewerId: UUID, targetUserId: UUID): PublicProfileLookupResult {
+        val row = conn.prepareStatement(
+            """
+            SELECT
+                u.id,
+                COALESCE(u.display_name, u.username) AS display_name,
+                u.username,
+                COALESCE(u.bio, '') AS bio,
+                u.avatar_key,
+                COALESCE(u.is_badge_verified, FALSE) AS is_badge_verified,
+                EXISTS (
+                    SELECT 1 FROM user_blocks b
+                    WHERE b.blocker_id = ? AND b.blocked_id = u.id
+                ) AS blocked_by_viewer,
+                EXISTS (
+                    SELECT 1 FROM user_blocks b
+                    WHERE b.blocker_id = u.id AND b.blocked_id = ?
+                ) AS blocked_by_target,
+                EXISTS (
+                    SELECT 1 FROM user_follows f
+                    WHERE f.follower_id = ? AND f.followee_id = u.id
+                ) AS i_follow,
+                EXISTS (
+                    SELECT 1 FROM user_follows f
+                    WHERE f.follower_id = u.id AND f.followee_id = ?
+                ) AS follows_me,
+                (
+                    SELECT n.nickname FROM user_nicknames n
+                    WHERE n.viewer_id = ? AND n.target_id = u.id
+                    LIMIT 1
+                ) AS viewer_nickname
+            FROM users u
+            WHERE u.id = ?
+              AND u.is_active = TRUE
+              AND u.profile_completed = TRUE
+              AND u.username IS NOT NULL
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, viewerId)
+            stmt.setObject(2, viewerId)
+            stmt.setObject(3, viewerId)
+            stmt.setObject(4, viewerId)
+            stmt.setObject(5, viewerId)
+            stmt.setObject(6, targetUserId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) return PublicProfileLookupResult.NotFound
+                val blockedByTarget = rs.getBoolean("blocked_by_target")
+                if (blockedByTarget && viewerId != targetUserId) {
+                    return PublicProfileLookupResult.BlockedByTarget(targetUserId)
+                }
+                val blockedByViewer = rs.getBoolean("blocked_by_viewer")
+                val iFollow = rs.getBoolean("i_follow")
+                val followsMe = rs.getBoolean("follows_me")
+                val relationship = when {
+                    blockedByViewer -> RelationshipState.NONE
+                    iFollow && followsMe -> RelationshipState.FRIENDS
+                    iFollow -> RelationshipState.FOLLOWING
+                    followsMe -> RelationshipState.FOLLOW_BACK
+                    else -> RelationshipState.NONE
+                }
+                Triple(
+                    PublicProfileRecord(
+                        userId = rs.getObject("id", UUID::class.java),
+                        displayName = rs.getString("display_name").orEmpty(),
+                        username = rs.getString("username").orEmpty(),
+                        bio = if (blockedByViewer) "" else rs.getString("bio").orEmpty(),
+                        avatarKey = rs.getString("avatar_key"),
+                        isVerified = rs.getBoolean("is_badge_verified"),
+                        followersCount = 0L,
+                        followingCount = 0L,
+                        subscribersCount = 0L,
+                        relationship = relationship,
+                        nickname = rs.getString("viewer_nickname"),
+                        isBlockedByViewer = blockedByViewer,
+                        isBlockedByTarget = false,
+                        backgroundPhotos = emptyList()
+                    ),
+                    blockedByViewer,
+                    rs.getObject("id", UUID::class.java)
+                )
+            }
+        }
+
+        val baseProfile = row.first
+        val blockedByViewer = row.second
+        val resolvedId = row.third
+        if (blockedByViewer) {
+            return PublicProfileLookupResult.BlockedByViewer(baseProfile)
+        }
+
+        val counts = readCounts(conn, resolvedId)
+        val backgrounds = conn.prepareStatement(
+            """
+            SELECT id, image_key, sort_order, width, height
+            FROM profile_background_photos
+            WHERE user_id = ?
+            ORDER BY sort_order ASC, created_at ASC
+            LIMIT 5
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, resolvedId)
+            val list = mutableListOf<ProfileBackgroundRecord>()
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    list.add(
+                        ProfileBackgroundRecord(
+                            id = rs.getObject("id", UUID::class.java),
+                            imageKey = rs.getString("image_key").orEmpty(),
+                            sortOrder = rs.getInt("sort_order"),
+                            width = rs.getInt("width"),
+                            height = rs.getInt("height")
+                        )
+                    )
+                }
+            }
+            list
+        }
+
+        return PublicProfileLookupResult.Visible(
+            baseProfile.copy(
+                followersCount = counts.followersCount,
+                followingCount = counts.followingCount,
+                subscribersCount = counts.subscribersCount,
+                backgroundPhotos = backgrounds
+            )
+        )
+    }
+
+    /**
+     * Lists a target user's followers or following with viewer-scoped relationships and private nicknames.
+     * Enforces bidirectional block filtering so blocked users cannot inspect lists or leak edges.
+     */
+    fun listUserConnections(
+        viewerId: UUID,
+        targetUserId: UUID,
+        type: SocialListType,
+        limit: Int,
+        offset: Int
+    ): ContactsPageRecord? = withAuthServiceTx { conn ->
+        if (type == SocialListType.SUBSCRIBERS) {
+            return@withAuthServiceTx ContactsPageRecord(items = emptyList(), nextOffset = null, hasMore = false)
+        }
+
+        // Verify target exists and neither user has blocked the other (unless self).
+        val allowed = conn.prepareStatement(
+            """
+            SELECT 1 FROM users u
+            WHERE u.id = ?
+              AND u.is_active = TRUE
+              AND u.profile_completed = TRUE
+              AND (
+                  u.id = ?
+                  OR NOT EXISTS (
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                  )
+              )
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, targetUserId)
+            stmt.setObject(2, viewerId)
+            stmt.setObject(3, viewerId)
+            stmt.setObject(4, viewerId)
+            stmt.executeQuery().use { rs -> rs.next() }
+        }
+        if (!allowed) return@withAuthServiceTx null
+
+        val joinClause = when (type) {
+            SocialListType.FOLLOWERS -> "JOIN user_follows edge ON edge.follower_id = u.id AND edge.followee_id = ?"
+            SocialListType.FOLLOWING -> "JOIN user_follows edge ON edge.followee_id = u.id AND edge.follower_id = ?"
+            SocialListType.SUBSCRIBERS -> return@withAuthServiceTx ContactsPageRecord(emptyList(), null, false)
+        }
+
+        val queryLimit = limit + 1
+        val collected = mutableListOf<ContactRecord>()
+        conn.prepareStatement(
+            """
+            SELECT
+                u.id,
+                COALESCE(u.display_name, u.username) AS display_name,
+                u.username,
+                u.avatar_key,
+                nick.nickname AS viewer_nickname,
+                (my_follow.followee_id IS NOT NULL) AS i_follow,
+                (their_follow.follower_id IS NOT NULL) AS follows_me
+            FROM users u
+            $joinClause
+            LEFT JOIN user_follows my_follow
+                ON my_follow.follower_id = ? AND my_follow.followee_id = u.id
+            LEFT JOIN user_follows their_follow
+                ON their_follow.follower_id = u.id AND their_follow.followee_id = ?
+            LEFT JOIN user_nicknames nick
+                ON nick.viewer_id = ? AND nick.target_id = u.id
+            WHERE u.is_active = TRUE
+              AND u.profile_completed = TRUE
+              AND u.username IS NOT NULL
+              AND (
+                  u.id = ?
+                  OR NOT EXISTS (
+                      SELECT 1 FROM user_blocks b
+                      WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
+                         OR (b.blocker_id = u.id AND b.blocked_id = ?)
+                  )
+              )
+            ORDER BY edge.created_at DESC, LOWER(u.display_name) ASC
+            LIMIT ? OFFSET ?
+            """.trimIndent()
+        ).use { stmt ->
+            var idx = 1
+            stmt.setObject(idx++, targetUserId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setObject(idx++, viewerId)
+            stmt.setInt(idx++, queryLimit)
+            stmt.setInt(idx, offset)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val iFollow = rs.getBoolean("i_follow")
+                    val followsMe = rs.getBoolean("follows_me")
+                    val relationship = when {
+                        iFollow && followsMe -> RelationshipState.FRIENDS
+                        iFollow -> RelationshipState.FOLLOWING
+                        followsMe -> RelationshipState.FOLLOW_BACK
+                        else -> RelationshipState.NONE
+                    }
+                    collected.add(
+                        ContactRecord(
+                            userId = rs.getObject("id", UUID::class.java),
+                            displayName = rs.getString("display_name").orEmpty(),
+                            username = rs.getString("username").orEmpty(),
+                            avatarKey = rs.getString("avatar_key"),
+                            relationship = relationship,
+                            isNearby = false,
+                            mutualCount = 0,
+                            nickname = rs.getString("viewer_nickname")
+                        )
+                    )
+                }
+            }
+        }
+
+        val hasMore = collected.size > limit
+        ContactsPageRecord(
+            items = if (hasMore) collected.take(limit) else collected,
+            nextOffset = if (hasMore) offset + limit else null,
+            hasMore = hasMore
+        )
+    }
+
+    fun upsertNicknameWithRls(
+        viewerId: UUID,
+        targetUserId: UUID,
+        nickname: String
+    ): NicknameMutationDecision = withUserRlsTx(viewerId) { conn ->
+        if (viewerId == targetUserId) return@withUserRlsTx NicknameMutationDecision.SelfActionNotAllowed
+
+        val targetExists = conn.prepareStatement(
+            "SELECT 1 FROM users WHERE id = ? AND is_active = TRUE AND profile_completed = TRUE LIMIT 1"
+        ).use { stmt ->
+            stmt.setObject(1, targetUserId)
+            stmt.executeQuery().use { rs -> rs.next() }
+        }
+        if (!targetExists) return@withUserRlsTx NicknameMutationDecision.TargetNotFoundOrUnavailable
+
+        conn.prepareStatement(
+            """
+            INSERT INTO user_nicknames (viewer_id, target_id, nickname, updated_at)
+            VALUES (?, ?, ?, NOW())
+            ON CONFLICT (viewer_id, target_id)
+            DO UPDATE SET nickname = EXCLUDED.nickname, updated_at = NOW()
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, viewerId)
+            stmt.setObject(2, targetUserId)
+            stmt.setString(3, nickname)
+            stmt.executeUpdate()
+        }
+        NicknameMutationDecision.Applied(targetUserId, nickname)
+    }
+
+    fun deleteNicknameWithRls(
+        viewerId: UUID,
+        targetUserId: UUID
+    ): NicknameMutationDecision = withUserRlsTx(viewerId) { conn ->
+        if (viewerId == targetUserId) return@withUserRlsTx NicknameMutationDecision.SelfActionNotAllowed
+        conn.prepareStatement(
+            "DELETE FROM user_nicknames WHERE viewer_id = ? AND target_id = ?"
+        ).use { stmt ->
+            stmt.setObject(1, viewerId)
+            stmt.setObject(2, targetUserId)
+            stmt.executeUpdate()
+        }
+        NicknameMutationDecision.Applied(targetUserId, null)
+    }
+
+    fun blockUserAtomic(
+        actorUserId: UUID,
+        targetUserId: UUID
+    ): BlockMutationDecision = withAuthServiceTx { conn ->
+        if (actorUserId == targetUserId) return@withAuthServiceTx BlockMutationDecision.SelfActionNotAllowed
+
+        val targetExists = conn.prepareStatement(
+            "SELECT 1 FROM users WHERE id = ? AND is_active = TRUE LIMIT 1"
+        ).use { stmt ->
+            stmt.setObject(1, targetUserId)
+            stmt.executeQuery().use { rs -> rs.next() }
+        }
+        if (!targetExists) return@withAuthServiceTx BlockMutationDecision.TargetNotFound
+
+        conn.prepareStatement(
+            """
+            INSERT INTO user_blocks (blocker_id, blocked_id)
+            VALUES (?, ?)
+            ON CONFLICT (blocker_id, blocked_id) DO NOTHING
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, actorUserId)
+            stmt.setObject(2, targetUserId)
+            stmt.executeUpdate()
+        }
+
+        // Remove follow edges in both directions so blocked users lose social graph linkage.
+        conn.prepareStatement(
+            """
+            DELETE FROM user_follows
+            WHERE (follower_id = ? AND followee_id = ?)
+               OR (follower_id = ? AND followee_id = ?)
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, actorUserId)
+            stmt.setObject(2, targetUserId)
+            stmt.setObject(3, targetUserId)
+            stmt.setObject(4, actorUserId)
+            stmt.executeUpdate()
+        }
+
+        BlockMutationDecision.Applied(
+            targetUserId = targetUserId,
+            blocked = true,
+            actorCounts = readCounts(conn, actorUserId),
+            targetCounts = readCounts(conn, targetUserId)
+        )
+    }
+
+    fun unblockUserAtomic(
+        actorUserId: UUID,
+        targetUserId: UUID
+    ): BlockMutationDecision = withAuthServiceTx { conn ->
+        if (actorUserId == targetUserId) return@withAuthServiceTx BlockMutationDecision.SelfActionNotAllowed
+        conn.prepareStatement(
+            "DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?"
+        ).use { stmt ->
+            stmt.setObject(1, actorUserId)
+            stmt.setObject(2, targetUserId)
+            stmt.executeUpdate()
+        }
+        BlockMutationDecision.Applied(
+            targetUserId = targetUserId,
+            blocked = false,
+            actorCounts = readCounts(conn, actorUserId),
+            targetCounts = readCounts(conn, targetUserId)
+        )
+    }
+
+    fun resolvePublicUsernameExists(username: String): Pair<Boolean, UUID?> = withAuthServiceTx { conn ->
+        conn.prepareStatement(
+            """
+            SELECT id FROM users
+            WHERE LOWER(username) = LOWER(?)
+              AND is_active = TRUE
+              AND profile_completed = TRUE
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setString(1, username)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) {
+                    true to rs.getObject("id", UUID::class.java)
+                } else {
+                    false to null
+                }
+            }
+        }
+    }
+
+    fun submitReportAtomic(
+        reporterId: UUID,
+        targetUserId: UUID,
+        reason: ReportReason,
+        impersonatedUsername: String?,
+        details: String,
+        idempotencyKey: String
+    ): ReportSubmitDecision = withAuthServiceTx { conn ->
+        if (reporterId == targetUserId) return@withAuthServiceTx ReportSubmitDecision.SelfActionNotAllowed
+
+        // Replay-safe idempotency check.
+        conn.prepareStatement(
+            """
+            SELECT id, status FROM user_reports
+            WHERE reporter_id = ? AND idempotency_key = ?
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, reporterId)
+            stmt.setString(2, idempotencyKey)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) {
+                    return@withAuthServiceTx ReportSubmitDecision.Submitted(
+                        reportId = rs.getObject("id", UUID::class.java),
+                        status = rs.getString("status").orEmpty(),
+                        deduplicated = true
+                    )
+                }
+            }
+        }
+
+        val targetExists = conn.prepareStatement(
+            "SELECT 1 FROM users WHERE id = ? AND is_active = TRUE LIMIT 1"
+        ).use { stmt ->
+            stmt.setObject(1, targetUserId)
+            stmt.executeQuery().use { rs -> rs.next() }
+        }
+        if (!targetExists) return@withAuthServiceTx ReportSubmitDecision.TargetNotFound
+
+        val resolvedImpersonatedId: UUID? = if (!impersonatedUsername.isNullOrBlank()) {
+            conn.prepareStatement(
+                """
+                SELECT id FROM users
+                WHERE LOWER(username) = LOWER(?)
+                  AND is_active = TRUE
+                LIMIT 1
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setString(1, impersonatedUsername)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getObject("id", UUID::class.java) else null
+                }
+            }
+        } else null
+
+        val inserted = conn.prepareStatement(
+            """
+            INSERT INTO user_reports
+                (reporter_id, target_id, reason_code, impersonated_username, impersonated_user_id, details, idempotency_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (reporter_id, idempotency_key) DO NOTHING
+            RETURNING id, status
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, reporterId)
+            stmt.setObject(2, targetUserId)
+            stmt.setString(3, reason.wireValue)
+            setNullableText(stmt, 4, impersonatedUsername)
+            if (resolvedImpersonatedId != null) {
+                stmt.setObject(5, resolvedImpersonatedId)
+            } else {
+                stmt.setNull(5, Types.OTHER)
+            }
+            stmt.setString(6, details)
+            stmt.setString(7, idempotencyKey)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getObject("id", UUID::class.java) to rs.getString("status").orEmpty() else null
+            }
+        }
+
+        if (inserted != null) {
+            return@withAuthServiceTx ReportSubmitDecision.Submitted(
+                reportId = inserted.first,
+                status = inserted.second,
+                deduplicated = false
+            )
+        }
+
+        // Concurrent duplicate idempotency key fallback.
+        conn.prepareStatement(
+            "SELECT id, status FROM user_reports WHERE reporter_id = ? AND idempotency_key = ? LIMIT 1"
+        ).use { stmt ->
+            stmt.setObject(1, reporterId)
+            stmt.setString(2, idempotencyKey)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) {
+                    ReportSubmitDecision.Submitted(
+                        reportId = rs.getObject("id", UUID::class.java),
+                        status = rs.getString("status").orEmpty(),
+                        deduplicated = true
+                    )
+                } else {
+                    ReportSubmitDecision.TargetNotFound
+                }
+            }
+        }
     }
 
     private fun setNullableText(stmt: java.sql.PreparedStatement, index: Int, value: String?) {

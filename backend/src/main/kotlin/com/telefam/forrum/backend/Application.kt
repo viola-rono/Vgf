@@ -5,14 +5,20 @@ import com.telefam.forrum.backend.auth.AuthDatabase
 import com.telefam.forrum.backend.auth.AuthUserRecord
 import com.telefam.forrum.backend.auth.BackgroundAddDecision
 import com.telefam.forrum.backend.auth.BackgroundDeleteDecision
+import com.telefam.forrum.backend.auth.BlockMutationDecision
 import com.telefam.forrum.backend.auth.FollowMutationDecision
 import com.telefam.forrum.backend.auth.GoogleIdTokenVerifier
+import com.telefam.forrum.backend.auth.NicknameMutationDecision
 import com.telefam.forrum.backend.auth.OtpVerifyDecision
 import com.telefam.forrum.backend.auth.ProfileBackgroundRecord
 import com.telefam.forrum.backend.auth.ProfileRecord
 import com.telefam.forrum.backend.auth.ProfileUpdateDecision
+import com.telefam.forrum.backend.auth.PublicProfileLookupResult
+import com.telefam.forrum.backend.auth.PublicProfileRecord
 import com.telefam.forrum.backend.auth.RateLimitDecision
 import com.telefam.forrum.backend.auth.RefreshDecision
+import com.telefam.forrum.backend.auth.ReportSubmitDecision
+import com.telefam.forrum.backend.auth.SocialListType
 import com.telefam.forrum.backend.contacts.AvatarUrlSigner
 import com.telefam.forrum.backend.contacts.ContactsSort
 import com.telefam.forrum.backend.contacts.ContactsTab
@@ -22,12 +28,16 @@ import com.telefam.forrum.backend.profile.ImageValidationResult
 import com.telefam.forrum.backend.profile.ImageValidationService
 import com.telefam.forrum.backend.profile.ProfileFieldResult
 import com.telefam.forrum.backend.profile.ProfileValidator
+import com.telefam.forrum.backend.realtime.RealtimeEventHub
 import com.telefam.forrum.backend.security.CryptoService
 import com.telefam.forrum.backend.security.JwtService
 import com.telefam.forrum.backend.security.ServerConfig
 import com.telefam.forrum.backend.sms.SmsDeliveryResult
 import com.telefam.forrum.backend.sms.SmsGatewayAdapter
 import com.telefam.forrum.backend.sms.WebhookSmsGatewayAdapter
+import com.telefam.forrum.backend.social.ReportReason
+import com.telefam.forrum.backend.social.SocialSafetyValidator
+import com.telefam.forrum.backend.social.SocialValidationResult
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -52,6 +62,7 @@ import io.ktor.server.request.receiveMultipart
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -59,9 +70,12 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -170,7 +184,66 @@ data class ContactItemDto(
     val avatarUrl: String? = null,
     val avatarExpiresAtEpochSec: Long? = null,
     val relationship: String,
-    val isNearby: Boolean = false
+    val isNearby: Boolean = false,
+    val nickname: String? = null
+)
+
+@Serializable
+data class PublicProfileDto(
+    val userId: String,
+    val displayName: String,
+    val username: String,
+    val bio: String = "",
+    val avatarUrl: String? = null,
+    val avatarExpiresAtEpochSec: Long? = null,
+    val isVerified: Boolean = false,
+    val followersCount: Long = 0L,
+    val followingCount: Long = 0L,
+    val subscribersCount: Long = 0L,
+    val relationship: String = "NONE",
+    val nickname: String? = null,
+    val isBlockedByViewer: Boolean = false,
+    val isBlockedByTarget: Boolean = false,
+    val backgroundPhotos: List<ProfileBackgroundDto> = emptyList()
+)
+
+@Serializable
+data class NicknameUpdateRequest(
+    val nickname: String
+)
+
+@Serializable
+data class NicknameUpdateResponse(
+    val targetUserId: String,
+    val nickname: String? = null
+)
+
+@Serializable
+data class BlockMutationResponse(
+    val targetUserId: String,
+    val blocked: Boolean,
+    val followersCount: Long = 0L,
+    val followingCount: Long = 0L
+)
+
+@Serializable
+data class ReportUserRequest(
+    val reason: String,
+    val impersonatedUsername: String? = null,
+    val details: String = ""
+)
+
+@Serializable
+data class ReportUserResponse(
+    val reportId: String,
+    val status: String,
+    val deduplicated: Boolean = false
+)
+
+@Serializable
+data class UsernameLookupResponse(
+    val username: String,
+    val exists: Boolean
 )
 
 @Serializable
@@ -257,7 +330,8 @@ fun Application.configureTelefamAuthServer(
     googleVerifier: GoogleIdTokenVerifier,
     appleVerifier: AppleIdTokenVerifier,
     imageService: ImageValidationService = ImageValidationService(config.avatarStorageDir),
-    avatarUrlSigner: AvatarUrlSigner = AvatarUrlSigner(config.avatarSigningKey, config.avatarUrlTtlSeconds)
+    avatarUrlSigner: AvatarUrlSigner = AvatarUrlSigner(config.avatarSigningKey, config.avatarUrlTtlSeconds),
+    eventHub: RealtimeEventHub = RealtimeEventHub()
 ) {
     install(CallId) {
         generate { UUID.randomUUID().toString() }
@@ -732,6 +806,14 @@ fun Application.configureTelefamAuthServer(
                 ) {
                     is ProfileUpdateDecision.Updated -> {
                         database.appendAuditLog("PROFILE_UPDATE", "SUCCESS", requestId, userId)
+                        eventHub.publishBroadcast(
+                            event = "profile_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", userId.toString())
+                                put("displayName", decision.profile.displayName)
+                                put("username", decision.profile.username)
+                            }.toString()
+                        )
                         call.respond(HttpStatusCode.OK, toProfileDto(decision.profile, config.publicBaseUrl, avatarUrlSigner))
                     }
                     ProfileUpdateDecision.UsernameTaken -> {
@@ -827,6 +909,13 @@ fun Application.configureTelefamAuthServer(
                         database.appendAuditLog("AVATAR_UPLOAD", "SUCCESS", requestId, userId)
                         val signed = avatarUrlSigner.signAvatarUrl(config.publicBaseUrl, avatarKey)
                             ?: error("Failed to sign uploaded avatar")
+                        eventHub.publishBroadcast(
+                            event = "profile_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", userId.toString())
+                                put("avatarChanged", true)
+                            }.toString()
+                        )
                         call.respond(
                             HttpStatusCode.OK,
                             AvatarUploadResponse(
@@ -938,6 +1027,13 @@ fun Application.configureTelefamAuthServer(
                             when (val dbDecision = database.addBackgroundPhotoWithRls(userId, imageKey, result.width, result.height)) {
                                 is BackgroundAddDecision.Added -> {
                                     database.appendAuditLog("BACKGROUND_UPLOAD", "SUCCESS", requestId, userId)
+                                    eventHub.publishBroadcast(
+                                        event = "backgrounds_updated",
+                                        dataJson = buildJsonObject {
+                                            put("userId", userId.toString())
+                                            put("count", dbDecision.allPhotos.size)
+                                        }.toString()
+                                    )
                                     call.respond(
                                         HttpStatusCode.Created,
                                         BackgroundListResponse(
@@ -990,6 +1086,13 @@ fun Application.configureTelefamAuthServer(
                         return@put
                     }
                     database.appendAuditLog("BACKGROUND_REORDER", "SUCCESS", requestId, userId)
+                    eventHub.publishBroadcast(
+                        event = "backgrounds_updated",
+                        dataJson = buildJsonObject {
+                            put("userId", userId.toString())
+                            put("count", updated.size)
+                        }.toString()
+                    )
                     call.respond(
                         HttpStatusCode.OK,
                         BackgroundListResponse(
@@ -1019,6 +1122,13 @@ fun Application.configureTelefamAuthServer(
                         is BackgroundDeleteDecision.Deleted -> {
                             imageService.deleteConfinedBackground(decision.deletedImageKey)
                             database.appendAuditLog("BACKGROUND_DELETE", "SUCCESS", requestId, userId)
+                            eventHub.publishBroadcast(
+                                event = "backgrounds_updated",
+                                dataJson = buildJsonObject {
+                                    put("userId", userId.toString())
+                                    put("count", decision.remainingPhotos.size)
+                                }.toString()
+                            )
                             call.respond(
                                 HttpStatusCode.OK,
                                 BackgroundListResponse(
@@ -1117,7 +1227,8 @@ fun Application.configureTelefamAuthServer(
                         avatarUrl = signed?.url,
                         avatarExpiresAtEpochSec = signed?.expiresAtEpochSec,
                         relationship = record.relationship.wireValue,
-                        isNearby = record.isNearby
+                        isNearby = record.isNearby,
+                        nickname = record.nickname
                     )
                 }
 
@@ -1188,6 +1299,35 @@ fun Application.configureTelefamAuthServer(
                 when (val decision = database.mutateFollowRelation(userId, targetId, action, idempotencyKey)) {
                     is FollowMutationDecision.Applied -> {
                         database.appendAuditLog("FOLLOW_${action.name}", "SUCCESS", requestId, userId)
+                        val actorCounts = database.getCountsForUser(userId)
+                        val targetCounts = database.getCountsForUser(targetId)
+                        eventHub.publishToUsers(
+                            userIds = listOf(userId, targetId),
+                            event = "follow_changed",
+                            dataJson = buildJsonObject {
+                                put("actorUserId", userId.toString())
+                                put("targetUserId", targetId.toString())
+                                put("relationship", decision.relationship.wireValue)
+                            }.toString()
+                        )
+                        eventHub.publishBroadcast(
+                            event = "counts_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", userId.toString())
+                                put("followersCount", actorCounts.followersCount)
+                                put("followingCount", actorCounts.followingCount)
+                                put("subscribersCount", actorCounts.subscribersCount)
+                            }.toString()
+                        )
+                        eventHub.publishBroadcast(
+                            event = "counts_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", targetId.toString())
+                                put("followersCount", targetCounts.followersCount)
+                                put("followingCount", targetCounts.followingCount)
+                                put("subscribersCount", targetCounts.subscribersCount)
+                            }.toString()
+                        )
                         call.respond(
                             HttpStatusCode.OK,
                             FollowMutationResponse(
@@ -1205,7 +1345,481 @@ fun Application.configureTelefamAuthServer(
                 }
             }
         }
+
+        route("/v1/users") {
+            get("/lookup/username") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@get
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "IMPERSONATION_LOOKUP_USER", userHash, 60L, 25, requestId, userId)) {
+                    return@get
+                }
+                val raw = call.request.queryParameters["username"]
+                when (val validated = SocialSafetyValidator.validateImpersonatedUsername(raw)) {
+                    is SocialValidationResult.Invalid -> {
+                        call.respond(
+                            HttpStatusCode.BadRequest,
+                            ApiErrorResponse(validated.errorCode, validated.message)
+                        )
+                    }
+                    is SocialValidationResult.Valid -> {
+                        val (exists, _) = database.resolvePublicUsernameExists(validated.value)
+                        call.respond(
+                            HttpStatusCode.OK,
+                            UsernameLookupResponse(username = validated.value, exists = exists)
+                        )
+                    }
+                }
+            }
+
+            get("/by-username/{username}") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@get
+                val clientIp = resolveClientIp(call, config.trustProxyHeaders)
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                val ipHash = crypto.hmacSha256Hex("ip:$clientIp")
+                if (!enforceRateLimit(call, database, "PROFILE_VIEW_USER", userHash, 60L, 90, requestId, userId) ||
+                    !enforceRateLimit(call, database, "PROFILE_VIEW_IP", ipHash, 60L, 180, requestId, userId)
+                ) {
+                    return@get
+                }
+                val validated = when (val v = SocialSafetyValidator.validateImpersonatedUsername(call.parameters["username"])) {
+                    is SocialValidationResult.Valid -> v.value
+                    is SocialValidationResult.Invalid -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_USERNAME", "Invalid username."))
+                        return@get
+                    }
+                }
+                respondPublicProfileLookup(call, database.getPublicUserProfileByUsername(userId, validated), config.publicBaseUrl, avatarUrlSigner)
+            }
+
+            get("/{targetUserId}") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@get
+                val clientIp = resolveClientIp(call, config.trustProxyHeaders)
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                val ipHash = crypto.hmacSha256Hex("ip:$clientIp")
+                if (!enforceRateLimit(call, database, "PROFILE_VIEW_USER", userHash, 60L, 90, requestId, userId) ||
+                    !enforceRateLimit(call, database, "PROFILE_VIEW_IP", ipHash, 60L, 180, requestId, userId)
+                ) {
+                    return@get
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@get
+                }
+                respondPublicProfileLookup(call, database.getPublicUserProfile(userId, targetId), config.publicBaseUrl, avatarUrlSigner)
+            }
+
+            get("/{targetUserId}/connections") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@get
+                val clientIp = resolveClientIp(call, config.trustProxyHeaders)
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                val ipHash = crypto.hmacSha256Hex("ip:$clientIp")
+                if (!enforceRateLimit(call, database, "PROFILE_SOCIAL_LIST_USER", userHash, 60L, 60, requestId, userId) ||
+                    !enforceRateLimit(call, database, "PROFILE_SOCIAL_LIST_IP", ipHash, 60L, 120, requestId, userId)
+                ) {
+                    return@get
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@get
+                }
+                val type = SocialListType.fromWire(call.request.queryParameters["type"]) ?: SocialListType.FOLLOWERS
+                val limit = ContactsValidator.clampLimit(call.request.queryParameters["limit"]?.toIntOrNull())
+                val offset = ContactsValidator.clampOffset(call.request.queryParameters["offset"]?.toIntOrNull())
+
+                val page = database.listUserConnections(userId, targetId, type, limit, offset) ?: run {
+                    call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Unavailable."))
+                    return@get
+                }
+                val items = page.items.map { record ->
+                    val signed = record.avatarKey?.let { key ->
+                        avatarUrlSigner.signAvatarUrl(config.publicBaseUrl, key)
+                    }
+                    ContactItemDto(
+                        userId = record.userId.toString(),
+                        displayName = record.displayName,
+                        username = record.username,
+                        avatarUrl = signed?.url,
+                        avatarExpiresAtEpochSec = signed?.expiresAtEpochSec,
+                        relationship = record.relationship.wireValue,
+                        isNearby = record.isNearby,
+                        nickname = record.nickname
+                    )
+                }
+                call.respond(
+                    HttpStatusCode.OK,
+                    ContactsListResponse(items = items, nextOffset = page.nextOffset, hasMore = page.hasMore)
+                )
+            }
+
+            put("/{targetUserId}/nickname") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@put
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "NICKNAME_MUTATE_USER", userHash, 60L, 30, requestId, userId)) {
+                    return@put
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@put
+                }
+                val body = call.receive<NicknameUpdateRequest>()
+                val cleaned = when (val v = SocialSafetyValidator.validateNickname(body.nickname)) {
+                    is SocialValidationResult.Valid -> v.value
+                    is SocialValidationResult.Invalid -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(v.errorCode, v.message))
+                        return@put
+                    }
+                }
+                when (val decision = database.upsertNicknameWithRls(userId, targetId, cleaned)) {
+                    is NicknameMutationDecision.Applied -> {
+                        database.appendAuditLog("NICKNAME_SET", "SUCCESS", requestId, userId)
+                        eventHub.publishToUsers(
+                            userIds = listOf(userId),
+                            event = "nickname_updated",
+                            dataJson = buildJsonObject {
+                                put("targetUserId", targetId.toString())
+                                put("nickname", decision.nickname.orEmpty())
+                            }.toString()
+                        )
+                        call.respond(
+                            HttpStatusCode.OK,
+                            NicknameUpdateResponse(targetUserId = targetId.toString(), nickname = decision.nickname)
+                        )
+                    }
+                    NicknameMutationDecision.SelfActionNotAllowed -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
+                    }
+                    NicknameMutationDecision.TargetNotFoundOrUnavailable -> {
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
+                    }
+                }
+            }
+
+            delete("/{targetUserId}/nickname") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@delete
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "NICKNAME_MUTATE_USER", userHash, 60L, 30, requestId, userId)) {
+                    return@delete
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@delete
+                }
+                when (database.deleteNicknameWithRls(userId, targetId)) {
+                    is NicknameMutationDecision.Applied -> {
+                        database.appendAuditLog("NICKNAME_CLEAR", "SUCCESS", requestId, userId)
+                        eventHub.publishToUsers(
+                            userIds = listOf(userId),
+                            event = "nickname_updated",
+                            dataJson = buildJsonObject {
+                                put("targetUserId", targetId.toString())
+                                put("nickname", "")
+                            }.toString()
+                        )
+                        call.respond(
+                            HttpStatusCode.OK,
+                            NicknameUpdateResponse(targetUserId = targetId.toString(), nickname = null)
+                        )
+                    }
+                    NicknameMutationDecision.SelfActionNotAllowed -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
+                    }
+                    NicknameMutationDecision.TargetNotFoundOrUnavailable -> {
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
+                    }
+                }
+            }
+
+            post("/{targetUserId}/block") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@post
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "BLOCK_MUTATE_USER", userHash, 60L, 20, requestId, userId)) {
+                    return@post
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@post
+                }
+                when (val decision = database.blockUserAtomic(userId, targetId)) {
+                    is BlockMutationDecision.Applied -> {
+                        database.appendAuditLog("USER_BLOCK", "SUCCESS", requestId, userId)
+                        eventHub.publishToUsers(
+                            userIds = listOf(userId, targetId),
+                            event = "block_changed",
+                            dataJson = buildJsonObject {
+                                put("blockerId", userId.toString())
+                                put("targetUserId", targetId.toString())
+                                put("blocked", true)
+                            }.toString()
+                        )
+                        eventHub.publishBroadcast(
+                            event = "counts_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", userId.toString())
+                                put("followersCount", decision.actorCounts.followersCount)
+                                put("followingCount", decision.actorCounts.followingCount)
+                                put("subscribersCount", decision.actorCounts.subscribersCount)
+                            }.toString()
+                        )
+                        eventHub.publishBroadcast(
+                            event = "counts_updated",
+                            dataJson = buildJsonObject {
+                                put("userId", targetId.toString())
+                                put("followersCount", decision.targetCounts.followersCount)
+                                put("followingCount", decision.targetCounts.followingCount)
+                                put("subscribersCount", decision.targetCounts.subscribersCount)
+                            }.toString()
+                        )
+                        call.respond(
+                            HttpStatusCode.OK,
+                            BlockMutationResponse(
+                                targetUserId = targetId.toString(),
+                                blocked = true,
+                                followersCount = decision.targetCounts.followersCount,
+                                followingCount = decision.targetCounts.followingCount
+                            )
+                        )
+                    }
+                    BlockMutationDecision.SelfActionNotAllowed -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
+                    }
+                    BlockMutationDecision.TargetNotFound -> {
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
+                    }
+                }
+            }
+
+            delete("/{targetUserId}/block") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@delete
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "BLOCK_MUTATE_USER", userHash, 60L, 20, requestId, userId)) {
+                    return@delete
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@delete
+                }
+                when (val decision = database.unblockUserAtomic(userId, targetId)) {
+                    is BlockMutationDecision.Applied -> {
+                        database.appendAuditLog("USER_UNBLOCK", "SUCCESS", requestId, userId)
+                        eventHub.publishToUsers(
+                            userIds = listOf(userId, targetId),
+                            event = "block_changed",
+                            dataJson = buildJsonObject {
+                                put("blockerId", userId.toString())
+                                put("targetUserId", targetId.toString())
+                                put("blocked", false)
+                            }.toString()
+                        )
+                        call.respond(
+                            HttpStatusCode.OK,
+                            BlockMutationResponse(
+                                targetUserId = targetId.toString(),
+                                blocked = false,
+                                followersCount = decision.targetCounts.followersCount,
+                                followingCount = decision.targetCounts.followingCount
+                            )
+                        )
+                    }
+                    BlockMutationDecision.SelfActionNotAllowed -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
+                    }
+                    BlockMutationDecision.TargetNotFound -> {
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
+                    }
+                }
+            }
+
+            post("/{targetUserId}/report") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@post
+                val clientIp = resolveClientIp(call, config.trustProxyHeaders)
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                val ipHash = crypto.hmacSha256Hex("ip:$clientIp")
+                if (!enforceRateLimit(call, database, "REPORT_SUBMIT_USER", userHash, 3600L, 10, requestId, userId) ||
+                    !enforceRateLimit(call, database, "REPORT_SUBMIT_IP", ipHash, 3600L, 25, requestId, userId)
+                ) {
+                    return@post
+                }
+                val targetId = runCatching {
+                    UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
+                }.getOrNull() ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
+                    return@post
+                }
+                val idemKey = call.request.header("Idempotency-Key")?.trim().orEmpty()
+                if (!ContactsValidator.isValidIdempotencyKey(idemKey)) {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("IDEMPOTENCY_REQUIRED", "Missing request key."))
+                    return@post
+                }
+                val body = call.receive<ReportUserRequest>()
+                val reason = ReportReason.fromWire(body.reason) ?: run {
+                    call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REASON", "Select a reason."))
+                    return@post
+                }
+                val impersonatedUsername: String? = if (reason == ReportReason.IMPERSONATION) {
+                    when (val v = SocialSafetyValidator.validateImpersonatedUsername(body.impersonatedUsername)) {
+                        is SocialValidationResult.Valid -> v.value
+                        is SocialValidationResult.Invalid -> {
+                            call.respond(HttpStatusCode.BadRequest, ApiErrorResponse(v.errorCode, v.message))
+                            return@post
+                        }
+                    }
+                } else {
+                    null
+                }
+                val details = SocialSafetyValidator.sanitizeReportDetails(body.details)
+
+                when (
+                    val decision = database.submitReportAtomic(
+                        reporterId = userId,
+                        targetUserId = targetId,
+                        reason = reason,
+                        impersonatedUsername = impersonatedUsername,
+                        details = details,
+                        idempotencyKey = idemKey
+                    )
+                ) {
+                    is ReportSubmitDecision.Submitted -> {
+                        database.appendAuditLog("USER_REPORT_${reason.wireValue}", "SUCCESS", requestId, userId)
+                        call.respond(
+                            if (decision.deduplicated) HttpStatusCode.OK else HttpStatusCode.Created,
+                            ReportUserResponse(
+                                reportId = decision.reportId.toString(),
+                                status = decision.status,
+                                deduplicated = decision.deduplicated
+                            )
+                        )
+                    }
+                    ReportSubmitDecision.SelfActionNotAllowed -> {
+                        call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
+                    }
+                    ReportSubmitDecision.TargetNotFound -> {
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
+                    }
+                }
+            }
+        }
+
+        route("/v1/events") {
+            get("/stream") {
+                val requestId = call.callId.orEmpty()
+                val userId = authenticateUserId(call, jwtService, crypto) ?: return@get
+                val userHash = crypto.hmacSha256Hex("usr:$userId")
+                if (!enforceRateLimit(call, database, "EVENTS_STREAM_USER", userHash, 60L, 12, requestId, userId)) {
+                    return@get
+                }
+                call.response.header(HttpHeaders.CacheControl, "no-cache, no-transform")
+                call.response.header(HttpHeaders.Connection, "keep-alive")
+                call.response.header("X-Accel-Buffering", "no")
+
+                val channel = eventHub.subscribe(userId)
+                try {
+                    call.respondTextWriter(contentType = ContentType.Text.EventStream) {
+                        write("event: connected\ndata: {\"ok\":true}\n\n")
+                        flush()
+                        while (!channel.isClosedForReceive) {
+                            val evt = withTimeoutOrNull(25_000L) {
+                                channel.receiveCatching().getOrNull()
+                            }
+                            if (evt != null) {
+                                write("id: ${evt.id}\nevent: ${evt.event}\ndata: ${evt.dataJson}\n\n")
+                                flush()
+                            } else if (channel.isClosedForReceive) {
+                                break
+                            } else {
+                                write("event: heartbeat\ndata: {}\n\n")
+                                flush()
+                            }
+                        }
+                    }
+                } finally {
+                    eventHub.unsubscribe(userId, channel)
+                }
+            }
+        }
     }
+}
+
+private suspend fun respondPublicProfileLookup(
+    call: ApplicationCall,
+    lookup: PublicProfileLookupResult,
+    publicBaseUrl: String,
+    avatarUrlSigner: AvatarUrlSigner
+) {
+    when (lookup) {
+        is PublicProfileLookupResult.Visible -> {
+            call.respond(HttpStatusCode.OK, toPublicProfileDto(lookup.profile, publicBaseUrl, avatarUrlSigner))
+        }
+        is PublicProfileLookupResult.BlockedByViewer -> {
+            call.respond(HttpStatusCode.OK, toPublicProfileDto(lookup.profile, publicBaseUrl, avatarUrlSigner))
+        }
+        is PublicProfileLookupResult.BlockedByTarget -> {
+            call.respond(
+                HttpStatusCode.Forbidden,
+                PublicProfileDto(
+                    userId = lookup.targetUserId.toString(),
+                    displayName = "",
+                    username = "",
+                    isBlockedByTarget = true
+                )
+            )
+        }
+        PublicProfileLookupResult.NotFound -> {
+            call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Profile unavailable."))
+        }
+    }
+}
+
+private fun toPublicProfileDto(
+    record: PublicProfileRecord,
+    publicBaseUrl: String,
+    avatarUrlSigner: AvatarUrlSigner
+): PublicProfileDto {
+    val signedAvatar = record.avatarKey?.let { avatarUrlSigner.signAvatarUrl(publicBaseUrl, it) }
+    val signedBackgrounds = if (record.isBlockedByViewer || record.isBlockedByTarget) {
+        emptyList()
+    } else {
+        record.backgroundPhotos.mapNotNull {
+            toBackgroundDto(it, publicBaseUrl, avatarUrlSigner)
+        }
+    }
+    return PublicProfileDto(
+        userId = record.userId.toString(),
+        displayName = record.displayName,
+        username = record.username,
+        bio = if (record.isBlockedByViewer || record.isBlockedByTarget) "" else record.bio,
+        avatarUrl = signedAvatar?.url,
+        avatarExpiresAtEpochSec = signedAvatar?.expiresAtEpochSec,
+        isVerified = record.isVerified,
+        followersCount = if (record.isBlockedByViewer || record.isBlockedByTarget) 0L else record.followersCount,
+        followingCount = if (record.isBlockedByViewer || record.isBlockedByTarget) 0L else record.followingCount,
+        subscribersCount = if (record.isBlockedByViewer || record.isBlockedByTarget) 0L else record.subscribersCount,
+        relationship = if (record.isBlockedByViewer || record.isBlockedByTarget) "NONE" else record.relationship.wireValue,
+        nickname = record.nickname,
+        isBlockedByViewer = record.isBlockedByViewer,
+        isBlockedByTarget = record.isBlockedByTarget,
+        backgroundPhotos = signedBackgrounds
+    )
 }
 
 private suspend fun authenticateUserId(

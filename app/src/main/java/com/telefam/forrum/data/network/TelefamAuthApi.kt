@@ -107,4 +107,55 @@ interface TelefamAuthApi {
         @Header("Idempotency-Key") idempotencyKey: String,
         @Body request: FollowMutationRequest
     ): Response<FollowMutationResponse>
+
+    @GET("v1/users/{targetUserId}")
+    suspend fun getUserProfile(
+        @Path("targetUserId") targetUserId: String
+    ): Response<PublicProfileDto>
+
+    @GET("v1/users/by-username/{username}")
+    suspend fun getUserProfileByUsername(
+        @Path("username") username: String
+    ): Response<PublicProfileDto>
+
+    @GET("v1/users/{targetUserId}/connections")
+    suspend fun getUserConnections(
+        @Path("targetUserId") targetUserId: String,
+        @Query("type") type: String,
+        @Query("limit") limit: Int = 30,
+        @Query("offset") offset: Int = 0
+    ): Response<ContactsListResponse>
+
+    @PUT("v1/users/{targetUserId}/nickname")
+    suspend fun setUserNickname(
+        @Path("targetUserId") targetUserId: String,
+        @Body request: NicknameUpdateRequest
+    ): Response<NicknameUpdateResponse>
+
+    @DELETE("v1/users/{targetUserId}/nickname")
+    suspend fun clearUserNickname(
+        @Path("targetUserId") targetUserId: String
+    ): Response<NicknameUpdateResponse>
+
+    @POST("v1/users/{targetUserId}/block")
+    suspend fun blockUser(
+        @Path("targetUserId") targetUserId: String
+    ): Response<BlockMutationResponse>
+
+    @DELETE("v1/users/{targetUserId}/block")
+    suspend fun unblockUser(
+        @Path("targetUserId") targetUserId: String
+    ): Response<BlockMutationResponse>
+
+    @POST("v1/users/{targetUserId}/report")
+    suspend fun reportUser(
+        @Path("targetUserId") targetUserId: String,
+        @Header("Idempotency-Key") idempotencyKey: String,
+        @Body request: ReportUserRequest
+    ): Response<ReportUserResponse>
+
+    @GET("v1/users/lookup/username")
+    suspend fun lookupUsername(
+        @Query("username") username: String
+    ): Response<UsernameLookupResponse>
 }

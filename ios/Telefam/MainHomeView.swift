@@ -60,6 +60,8 @@ struct MainHomeView: View {
     @State private var selectedTab: MainTab
     @State private var headerDestination: HeaderDestination?
     @State private var contactsInitialTab: ContactsTabOption = .all
+    @State private var profileStack: [UserProfileRoute] = []
+    @State private var ownerSocialListKind: SocialListKind?
 
     init(
         authClient: TelefamAuthClient,
@@ -190,7 +192,16 @@ struct MainHomeView: View {
                     ContactsView(
                         authClient: authClient,
                         ownerUserId: ownerUserId,
-                        initialTab: contactsInitialTab
+                        initialTab: contactsInitialTab,
+                        onUserTap: { user in
+                            openUserProfile(
+                                UserProfileRoute(
+                                    userId: user.userId,
+                                    username: user.username,
+                                    seedDisplayName: user.effectiveDisplayName
+                                )
+                            )
+                        }
                     )
                     .id(contactsInitialTab)
                 } else if isFullBleedProfile {
@@ -201,12 +212,10 @@ struct MainHomeView: View {
                             fallbackAvatar: profileAvatar,
                             onEditProfile: onEditProfile,
                             onOpenFollowers: {
-                                contactsInitialTab = .followers
-                                withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .contacts }
+                                ownerSocialListKind = .followers
                             },
                             onOpenFollowing: {
-                                contactsInitialTab = .following
-                                withAnimation(.easeInOut(duration: 0.2)) { headerDestination = .contacts }
+                                ownerSocialListKind = .following
                             },
                             onAvatarUpdated: onAvatarUpdated
                         )
@@ -354,6 +363,77 @@ struct MainHomeView: View {
                 }
                 .frame(height: 66)
             }
+
+            if let topRoute = profileStack.last {
+                UserProfileView(
+                    authClient: authClient,
+                    ownerUserId: ownerUserId,
+                    route: topRoute,
+                    onBack: { popUserProfile() },
+                    onOpenProfile: { nextRoute in openUserProfile(nextRoute) }
+                )
+                .id(topRoute.id)
+                .transition(.move(edge: .trailing))
+                .gesture(
+                    DragGesture(minimumDistance: 24)
+                        .onEnded { value in
+                            if value.startLocation.x < 36 && value.translation.width > 90 && abs(value.translation.height) < 80 {
+                                popUserProfile()
+                            }
+                        }
+                )
+                .zIndex(10)
+            }
+        }
+        .sheet(item: $ownerSocialListKind) { kind in
+            SocialListSheetView(
+                authClient: authClient,
+                ownerUserId: ownerUserId,
+                targetUserId: ownerUserId,
+                targetDisplayName: authClient.ownerProfileStore.readProfile(ownerUserId: ownerUserId)?.displayName ?? "Profile",
+                initialKind: kind,
+                onSelectUser: { user in
+                    ownerSocialListKind = nil
+                    openUserProfile(
+                        UserProfileRoute(
+                            userId: user.userId,
+                            username: user.username,
+                            seedDisplayName: user.effectiveDisplayName
+                        )
+                    )
+                }
+            )
+        }
+        .task {
+            authClient.startRealtimeStream()
+        }
+        .onDisappear {
+            authClient.stopRealtimeStream()
+        }
+    }
+
+    private func openUserProfile(_ route: UserProfileRoute) {
+        if let targetId = route.userId, targetId == ownerUserId {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                profileStack.removeAll()
+                headerDestination = nil
+                selectedTab = .profile
+            }
+            return
+        }
+        if let top = profileStack.last {
+            if let a = top.userId, let b = route.userId, a == b { return }
+            if let a = top.username?.lowercased(), let b = route.username?.lowercased(), !a.isEmpty, a == b { return }
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+            profileStack.append(route)
+        }
+    }
+
+    private func popUserProfile() {
+        guard !profileStack.isEmpty else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) {
+            _ = profileStack.popLast()
         }
     }
 }

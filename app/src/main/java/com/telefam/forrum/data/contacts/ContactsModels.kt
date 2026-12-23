@@ -66,13 +66,17 @@ data class ContactUser(
     val avatarUrl: String? = null,
     val avatarExpiresAtEpochSec: Long? = null,
     val relationship: String = RelationshipState.NONE.wireValue,
-    val isNearby: Boolean = false
+    val isNearby: Boolean = false,
+    val nickname: String? = null
 ) {
+    val effectiveDisplayName: String
+        get() = nickname?.takeIf { it.isNotBlank() } ?: displayName
+
     val relationshipState: RelationshipState
         get() = RelationshipState.fromWire(relationship)
 
     val initialLetter: String
-        get() = (displayName.trim().firstOrNull() ?: username.trim().firstOrNull() ?: '?')
+        get() = (effectiveDisplayName.trim().firstOrNull() ?: username.trim().firstOrNull() ?: '?')
             .uppercaseChar()
             .toString()
 

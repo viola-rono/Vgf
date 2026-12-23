@@ -5,17 +5,20 @@ struct ContactsView: View {
     @ObservedObject var authClient: TelefamAuthClient
     let ownerUserId: String
     let initialTab: ContactsTabOption
+    let onUserTap: (ContactItemDTO) -> Void
 
     @State private var selectedTab: ContactsTabOption
 
     init(
         authClient: TelefamAuthClient,
         ownerUserId: String,
-        initialTab: ContactsTabOption = .all
+        initialTab: ContactsTabOption = .all,
+        onUserTap: @escaping (ContactItemDTO) -> Void = { _ in }
     ) {
         self.authClient = authClient
         self.ownerUserId = ownerUserId
         self.initialTab = initialTab
+        self.onUserTap = onUserTap
         _selectedTab = State(initialValue: initialTab)
     }
 
@@ -238,6 +241,7 @@ struct ContactsView: View {
                                 isDark: scheme == .dark,
                                 mutedText: mutedText,
                                 isBusy: pendingUserIds.contains(user.userId),
+                                onUserTap: { onUserTap(user) },
                                 onFollowTap: { toggleFollow(user) }
                             )
                             .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -419,47 +423,62 @@ private struct ContactUserRowView: View {
     let isDark: Bool
     let mutedText: Color
     let isBusy: Bool
+    let onUserTap: () -> Void
     let onFollowTap: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [.telefamRedBright, .telefamRed, .telefamRedDeep],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                if let url = user.usableSignedAvatarURL() {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        default:
+            Button(action: onUserTap) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [.telefamRedBright, .telefamRed, .telefamRedDeep],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                        if let url = user.usableSignedAvatarURL() {
+                            AsyncImage(url: url) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image.resizable().scaledToFill()
+                                default:
+                                    initialText
+                                }
+                            }
+                        } else {
                             initialText
                         }
                     }
-                } else {
-                    initialText
+                    .frame(width: 48, height: 48)
+                    .clipShape(Circle())
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(user.effectiveDisplayName)
+                                .font(.inter(15.5, weight: .medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if let nick = user.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+                                Image(systemName: "tag")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(mutedText)
+                            }
+                        }
+                        Text("@\(user.username)")
+                            .font(.inter(13))
+                            .foregroundColor(mutedText)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
                 }
+                .contentShape(Rectangle())
             }
-            .frame(width: 48, height: 48)
-            .clipShape(Circle())
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(user.displayName)
-                    .font(.inter(15.5, weight: .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                Text("@\(user.username)")
-                    .font(.inter(13))
-                    .foregroundColor(mutedText)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
+            .buttonStyle(.plain)
+            .accessibilityLabel(user.effectiveDisplayName)
 
             Button(action: onFollowTap) {
                 pillContent

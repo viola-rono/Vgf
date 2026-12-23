@@ -72,15 +72,23 @@ struct ContactItemDTO: Codable, Identifiable, Equatable {
     let avatarExpiresAtEpochSec: Int64?
     var relationship: String
     let isNearby: Bool?
+    var nickname: String? = nil
 
     var id: String { userId }
+
+    var effectiveDisplayName: String {
+        if let nick = nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+            return nick
+        }
+        return displayName
+    }
 
     var relationshipStatus: RelationshipStatus {
         RelationshipStatus(rawValue: relationship) ?? .none
     }
 
     var initialLetter: String {
-        let source = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = effectiveDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallback = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let char = source.first ?? fallback.first ?? "?"
         return String(char).uppercased()

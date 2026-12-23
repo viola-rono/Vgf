@@ -63,7 +63,11 @@ import com.telefam.forrum.data.contacts.ContactsSort
 import com.telefam.forrum.data.contacts.ContactsTab
 import com.telefam.forrum.data.profile.CachedBackgroundPhoto
 import com.telefam.forrum.data.profile.OwnerContentTab
+import com.telefam.forrum.data.profile.ReportReason
+import com.telefam.forrum.data.profile.SocialListType
 import com.telefam.forrum.ui.components.OfflineStatusBanner
+import com.telefam.forrum.ui.components.ReportUserSheet
+import com.telefam.forrum.ui.components.SocialListSheet
 import com.telefam.forrum.ui.components.TelefamLogoBadge
 import com.telefam.forrum.ui.components.TelefamWordmark
 import com.telefam.forrum.ui.icons.LucideIcons
@@ -99,6 +103,29 @@ fun HomeScreen(
     onApplyBackgroundCrop: (Float, Float, Float) -> Unit,
     onDeleteBackground: (CachedBackgroundPhoto) -> Unit,
     onMoveBackground: (Int, Int) -> Unit,
+    onOpenUserProfile: (ContactUser) -> Unit = {},
+    onNavigateBackUserProfile: () -> Unit = {},
+    onRefreshVisitedProfile: () -> Unit = {},
+    onToggleFollowVisited: () -> Unit = {},
+    onOpenSocialList: (SocialListType) -> Unit = {},
+    onShowTransientMessage: (String) -> Unit = {},
+    onSaveVisitedNickname: (String) -> Unit = {},
+    onClearVisitedNickname: () -> Unit = {},
+    onSetVisitedBlocked: (Boolean) -> Unit = {},
+    onSelectSocialListTab: (SocialListType) -> Unit = {},
+    onRefreshSocialList: () -> Unit = {},
+    onLoadMoreSocialList: () -> Unit = {},
+    onToggleFollowInSocialList: (ContactUser) -> Unit = {},
+    onDismissSocialList: () -> Unit = {},
+    onOpenReportDialog: () -> Unit = {},
+    onSelectReportReason: (ReportReason) -> Unit = {},
+    onReportImpersonatedChanged: (String) -> Unit = {},
+    onVerifyReportImpersonated: () -> Unit = {},
+    onReportDetailsChanged: (String) -> Unit = {},
+    onAdvanceReportStep: () -> Unit = {},
+    onBackReportStep: () -> Unit = {},
+    onSubmitReport: () -> Unit = {},
+    onDismissReport: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -174,6 +201,7 @@ fun HomeScreen(
                         onRefresh = onRefreshContacts,
                         onLoadMore = onLoadMoreContacts,
                         onToggleFollow = onToggleFollowUser,
+                        onUserClick = onOpenUserProfile,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else if (isOwnerProfileActive) {
@@ -249,6 +277,83 @@ fun HomeScreen(
                 dividerColor = dividerColor,
                 onSelectTab = onSelectTab
             )
+        }
+
+        // Full-bleed visited User Profile overlay preserving Home/Contacts state underneath
+        val activeRoute = uiState.profileStack.lastOrNull()
+        if (activeRoute != null) {
+            UserProfileScreen(
+                ownerUserId = uiState.session?.userId,
+                profile = uiState.activeVisitedProfile,
+                seedDisplayName = activeRoute.seedDisplayName,
+                isLoading = uiState.isVisitedProfileLoading,
+                isOffline = uiState.isVisitedProfileOffline || !uiState.isOnline,
+                errorMessage = uiState.visitedProfileError,
+                isFollowPending = uiState.isVisitedFollowPending,
+                onBack = onNavigateBackUserProfile,
+                onRefresh = onRefreshVisitedProfile,
+                onFollowClick = onToggleFollowVisited,
+                onMessageClick = { onShowTransientMessage("Coming Soon") },
+                onSubscribeClick = { onShowTransientMessage("Coming Soon") },
+                onOpenSocialList = onOpenSocialList,
+                onCopyFeedback = onShowTransientMessage,
+                onSaveNickname = onSaveVisitedNickname,
+                onClearNickname = onClearVisitedNickname,
+                onSetBlocked = onSetVisitedBlocked,
+                onOpenReport = onOpenReportDialog
+            )
+        }
+
+        // Reusable spring-animated Social List Sheet (Owner Profile + visited User Profile)
+        uiState.socialListSheet?.let { sheetState ->
+            SocialListSheet(
+                state = sheetState,
+                ownerUserId = uiState.session?.userId,
+                onSelectType = onSelectSocialListTab,
+                onRefresh = onRefreshSocialList,
+                onLoadMore = onLoadMoreSocialList,
+                onUserClick = onOpenUserProfile,
+                onFollowClick = onToggleFollowInSocialList,
+                onDismiss = onDismissSocialList
+            )
+        }
+
+        // Multi-step Report Sheet (Impersonation @username lookup + offline draft retry)
+        uiState.reportDialog?.let { reportState ->
+            ReportUserSheet(
+                state = reportState,
+                onSelectReason = onSelectReportReason,
+                onImpersonatedUsernameChange = onReportImpersonatedChanged,
+                onVerifyImpersonatedUsername = onVerifyReportImpersonated,
+                onDetailsChange = onReportDetailsChanged,
+                onNextStep = onAdvanceReportStep,
+                onBackStep = onBackReportStep,
+                onSubmit = onSubmitReport,
+                onDismiss = onDismissReport
+            )
+        }
+
+        // Minimal transient feedback pill ("Copied", "Coming Soon", "Blocked", etc.)
+        uiState.transientMessage?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 96.dp)
+            ) {
+                Surface(
+                    color = if (isDark) Color(0xFF1F1F26) else Color(0xFF17171C),
+                    shape = RoundedCornerShape(50),
+                    shadowElevation = 6.dp
+                ) {
+                    Text(
+                        text = msg,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                    )
+                }
+            }
         }
     }
 }
