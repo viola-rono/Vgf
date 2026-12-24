@@ -16,6 +16,10 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    ndk {
+      abiFilters += "arm64-v8a"
+    }
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     buildConfigField(
@@ -79,6 +83,11 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  packaging {
+    jniLibs {
+      excludes += "**/libsignal_jni_testing.so"
+    }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
