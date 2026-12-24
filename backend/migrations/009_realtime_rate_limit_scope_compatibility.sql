@@ -25,6 +25,10 @@ ALTER TABLE api_rate_limits ADD CONSTRAINT api_rate_limits_scope_check CHECK (
         'BLOCK_MUTATE_USER',
         'REPORT_SUBMIT_USER', 'REPORT_SUBMIT_IP',
         'IMPERSONATION_LOOKUP_USER',
-        'EVENTS_STREAM_USER'
+        'EVENTS_STREAM_USER',
+        'CHAT_KEYS_USER', 'CHAT_PREKEYS_USER',
+        'CHAT_LIST_USER', 'CHAT_SEND_USER',
+        'CHAT_HISTORY_USER', 'CHAT_PIN_USER',
+        'CHAT_LINK_USER'
     )
 );
