@@ -168,7 +168,41 @@ fun TelefamApp(
                     onAdvanceReportStep = viewModel::advanceReportStep,
                     onBackReportStep = viewModel::backReportStep,
                     onSubmitReport = viewModel::submitReport,
-                    onDismissReport = viewModel::closeReportDialog
+                    onDismissReport = viewModel::closeReportDialog,
+                    klipdropRepository = viewModel.chatRepository.klipdrop,
+                    voiceController = viewModel.chatRepository.voiceController,
+                    onRefreshChats = { viewModel.refreshChats(isPullToRefresh = true) },
+                    onOpenConversation = viewModel::openConversation,
+                    onCloseChatRoom = viewModel::closeChatRoom,
+                    onOpenChatFromProfile = viewModel::openChatFromVisitedProfile,
+                    onOpenChatPeerProfile = viewModel::openActiveChatPeerProfile,
+                    onSendChatText = viewModel::sendChatText,
+                    onSendChatKlipdrop = viewModel::sendChatKlipdrop,
+                    onSendChatVoice = viewModel::sendChatVoice,
+                    onChatTypingChanged = viewModel::sendChatTyping,
+                    onLoadOlderChatMessages = viewModel::loadOlderChatMessages,
+                    onToggleChatMuted = viewModel::toggleChatMuted,
+                    onSetChatDisappearingTtl = viewModel::setChatDisappearingTtl,
+                    onToggleChatBlock = viewModel::toggleChatPeerBlock,
+                    onOpenChatReport = viewModel::openReportForActiveChat,
+                    onFetchChatSafetyNumber = viewModel::fetchActiveChatSafetyNumber,
+                    onConsumeViewOnce = viewModel::consumeViewOnce,
+                    onSetShowChatsSettings = viewModel::setShowChatsSettings,
+                    onSetShowPinBackupDialog = viewModel::setShowPinBackupDialog,
+                    onSetShowLinkedDevicesSheet = viewModel::setShowLinkedDevicesSheet,
+                    onSaveBackupPin = viewModel::saveBackupPin,
+                    onRestoreBackupPin = viewModel::restoreBackupPin,
+                    onResetBackupPin = viewModel::resetBackupPin,
+                    onDismissPinRestorePrompt = viewModel::dismissPinRestorePrompt,
+                    onCreateLinkSession = { viewModel.chatRepository.createLinkSession() },
+                    onPollLinkSession = { token, kp ->
+                        val ownerId = uiState.session?.userId.orEmpty()
+                        viewModel.chatRepository.pollLinkSession(ownerId, token, kp)
+                    },
+                    onApproveScannedQr = { raw ->
+                        val ownerId = uiState.session?.userId.orEmpty()
+                        viewModel.chatRepository.approveScannedQr(ownerId, raw)
+                    }
                 )
             }
         }

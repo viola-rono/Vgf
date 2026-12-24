@@ -34,6 +34,7 @@ class TelefamApiClient(
     private val baseUrl: String = sanitizeBaseUrl(BuildConfig.TELEFAM_API_BASE_URL),
     private val moshi: Moshi = Moshi.Builder().build()
 ) {
+    val apiBaseUrl: String get() = baseUrl
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val refreshRequestAdapter = moshi.adapter(RefreshTokenRequest::class.java)
     private val authSessionAdapter = moshi.adapter(AuthSessionResponse::class.java)
@@ -104,6 +105,15 @@ class TelefamApiClient(
             .addConverterFactory(MoshiConverterFactory.create(moshi))
             .build()
             .create(TelefamAuthApi::class.java)
+    }
+
+    val chatApi: com.telefam.forrum.data.chat.TelefamChatApi by lazy {
+        Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(buildBaseClient(includeAuthenticator = true))
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(com.telefam.forrum.data.chat.TelefamChatApi::class.java)
     }
 
     private fun buildBaseClient(includeAuthenticator: Boolean): OkHttpClient {

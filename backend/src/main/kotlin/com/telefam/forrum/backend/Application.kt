@@ -28,6 +28,9 @@ import com.telefam.forrum.backend.profile.ImageValidationResult
 import com.telefam.forrum.backend.profile.ImageValidationService
 import com.telefam.forrum.backend.profile.ProfileFieldResult
 import com.telefam.forrum.backend.profile.ProfileValidator
+import com.telefam.forrum.backend.chat.ChatDatabase
+import com.telefam.forrum.backend.chat.ChatWebSocketHub
+import com.telefam.forrum.backend.chat.installChatRoutes
 import com.telefam.forrum.backend.realtime.RealtimeEventHub
 import com.telefam.forrum.backend.security.CryptoService
 import com.telefam.forrum.backend.security.JwtService
@@ -69,7 +72,11 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.pingPeriod
+import io.ktor.server.websocket.timeout
 import io.ktor.utils.io.readRemaining
+import java.time.Duration
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
@@ -353,6 +360,13 @@ fun Application.configureTelefamAuthServer(
 
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true; encodeDefaults = true })
+    }
+
+    install(WebSockets) {
+        pingPeriod = Duration.ofSeconds(25)
+        timeout = Duration.ofSeconds(60)
+        maxFrameSize = 4L * 1024L * 1024L
+        masking = false
     }
 
     install(StatusPages) {
@@ -1757,6 +1771,18 @@ fun Application.configureTelefamAuthServer(
                 }
             }
         }
+
+        val chatDb = ChatDatabase(database)
+        val chatHub = ChatWebSocketHub()
+        installChatRoutes(
+            authDb = database,
+            chatDb = chatDb,
+            chatHub = chatHub,
+            jwtService = jwtService,
+            crypto = crypto,
+            publicBaseUrl = config.publicBaseUrl,
+            avatarUrlSigner = avatarUrlSigner
+        )
     }
 }
 
@@ -1795,8 +1821,9 @@ private fun toPublicProfileDto(
     publicBaseUrl: String,
     avatarUrlSigner: AvatarUrlSigner
 ): PublicProfileDto {
-    val signedAvatar = record.avatarKey?.let { avatarUrlSigner.signAvatarUrl(publicBaseUrl, it) }
-    val signedBackgrounds = if (record.isBlockedByViewer || record.isBlockedByTarget) {
+    val isBlocked = record.isBlockedByViewer || record.isBlockedByTarget
+    val signedAvatar = if (isBlocked) null else record.avatarKey?.let { avatarUrlSigner.signAvatarUrl(publicBaseUrl, it) }
+    val signedBackgrounds = if (isBlocked) {
         emptyList()
     } else {
         record.backgroundPhotos.mapNotNull {

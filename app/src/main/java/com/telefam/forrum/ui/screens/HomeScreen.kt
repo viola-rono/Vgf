@@ -65,7 +65,17 @@ import com.telefam.forrum.data.profile.CachedBackgroundPhoto
 import com.telefam.forrum.data.profile.OwnerContentTab
 import com.telefam.forrum.data.profile.ReportReason
 import com.telefam.forrum.data.profile.SocialListType
+import com.telefam.forrum.data.chat.ChatConversationEntity
+import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.KlipdropItem
+import com.telefam.forrum.data.chat.KlipdropRepository
+import com.telefam.forrum.data.chat.SafetyNumberInfo
+import com.telefam.forrum.data.chat.VoiceAudioController
+import com.telefam.forrum.ui.components.ChatsSettingsScreen
+import com.telefam.forrum.ui.components.LinkedDevicesSheet
 import com.telefam.forrum.ui.components.OfflineStatusBanner
+import com.telefam.forrum.ui.components.PinBackupDialog
+import com.telefam.forrum.ui.components.PinRestorePromptScreen
 import com.telefam.forrum.ui.components.ReportUserSheet
 import com.telefam.forrum.ui.components.SocialListSheet
 import com.telefam.forrum.ui.components.TelefamLogoBadge
@@ -126,6 +136,34 @@ fun HomeScreen(
     onBackReportStep: () -> Unit = {},
     onSubmitReport: () -> Unit = {},
     onDismissReport: () -> Unit = {},
+    klipdropRepository: KlipdropRepository? = null,
+    voiceController: VoiceAudioController? = null,
+    onRefreshChats: () -> Unit = {},
+    onOpenConversation: (ChatConversationEntity) -> Unit = {},
+    onCloseChatRoom: () -> Unit = {},
+    onOpenChatFromProfile: () -> Unit = {},
+    onOpenChatPeerProfile: () -> Unit = {},
+    onSendChatText: (String, ChatMessageEntity?) -> Unit = { _, _ -> },
+    onSendChatKlipdrop: (KlipdropItem, ChatMessageEntity?) -> Unit = { _, _ -> },
+    onSendChatVoice: (java.io.File, Long, Boolean) -> Unit = { _, _, _ -> },
+    onChatTypingChanged: (Boolean) -> Unit = {},
+    onLoadOlderChatMessages: () -> Unit = {},
+    onToggleChatMuted: (Boolean) -> Unit = {},
+    onSetChatDisappearingTtl: (Int) -> Unit = {},
+    onToggleChatBlock: (Boolean) -> Unit = {},
+    onOpenChatReport: () -> Unit = {},
+    onFetchChatSafetyNumber: (suspend () -> SafetyNumberInfo)? = null,
+    onConsumeViewOnce: (ChatMessageEntity) -> Unit = {},
+    onSetShowChatsSettings: (Boolean) -> Unit = {},
+    onSetShowPinBackupDialog: (Boolean) -> Unit = {},
+    onSetShowLinkedDevicesSheet: (Boolean) -> Unit = {},
+    onSaveBackupPin: (String) -> Unit = {},
+    onRestoreBackupPin: (String) -> Unit = {},
+    onResetBackupPin: () -> Unit = {},
+    onDismissPinRestorePrompt: () -> Unit = {},
+    onCreateLinkSession: (suspend () -> Result<Pair<String, java.security.KeyPair>>)? = null,
+    onPollLinkSession: (suspend (String, java.security.KeyPair) -> Result<Int?>)? = null,
+    onApproveScannedQr: (suspend (String) -> Result<Unit>)? = null,
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -150,9 +188,10 @@ fun HomeScreen(
             .background(screenBg)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar: hidden on Owner Profile tab so the curved crimson hero wave bleeds edge-to-edge
+            // Top bar: hidden on Owner Profile and Chats tabs for clean edge-to-edge layout
             val isOwnerProfileActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.PROFILE
-            if (!isOwnerProfileActive) {
+            val isChatsTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.CHATS
+            if (!isOwnerProfileActive && !isChatsTabActive) {
                 if (uiState.headerDestination == null) {
                     MainTopBar(
                         isDark = isDark,
@@ -234,6 +273,18 @@ fun HomeScreen(
                             }
                         }
                     }
+                } else if (isChatsTabActive) {
+                    ChatsListScreen(
+                        conversations = uiState.conversations,
+                        typingPeerIds = uiState.typingPeerIds,
+                        isRefreshing = uiState.isChatsRefreshing,
+                        isLoading = uiState.isChatsLoading,
+                        onRefresh = onRefreshChats,
+                        onOpenConversation = onOpenConversation,
+                        onOpenSettings = { onSetShowChatsSettings(true) },
+                        onComingSoon = { onShowTransientMessage("Coming Soon") },
+                        modifier = Modifier.fillMaxSize()
+                    )
                 } else {
                     AnimatedContent(
                         targetState = Pair(uiState.headerDestination, uiState.selectedTab),
@@ -272,6 +323,7 @@ fun HomeScreen(
             MainBottomNavBar(
                 selectedTab = uiState.selectedTab,
                 avatarBitmap = uiState.profileAvatarBitmap,
+                chatsUnreadCount = if (uiState.chatsTabBadgeCleared) 0 else uiState.totalChatUnread,
                 isDark = isDark,
                 barBg = barBg,
                 dividerColor = dividerColor,
@@ -293,7 +345,7 @@ fun HomeScreen(
                 onBack = onNavigateBackUserProfile,
                 onRefresh = onRefreshVisitedProfile,
                 onFollowClick = onToggleFollowVisited,
-                onMessageClick = { onShowTransientMessage("Coming Soon") },
+                onMessageClick = onOpenChatFromProfile,
                 onSubscribeClick = { onShowTransientMessage("Coming Soon") },
                 onOpenSocialList = onOpenSocialList,
                 onCopyFeedback = onShowTransientMessage,
@@ -330,6 +382,75 @@ fun HomeScreen(
                 onBackStep = onBackReportStep,
                 onSubmit = onSubmitReport,
                 onDismiss = onDismissReport
+            )
+        }
+
+        // Full-screen E2EE Chat Room overlay
+        val activeConv = uiState.activeConversationId?.let { id ->
+            uiState.conversations.firstOrNull { it.conversationId == id }
+        }
+        if (activeConv != null && klipdropRepository != null && voiceController != null && onFetchChatSafetyNumber != null) {
+            ChatRoomScreen(
+                conversation = activeConv,
+                messages = uiState.activeChatMessages,
+                isPeerTyping = activeConv.peerUserId in uiState.typingPeerIds,
+                klipdrop = klipdropRepository,
+                voiceController = voiceController,
+                onBack = onCloseChatRoom,
+                onOpenPeerProfile = onOpenChatPeerProfile,
+                onSendText = onSendChatText,
+                onSendKlipdrop = onSendChatKlipdrop,
+                onSendVoice = onSendChatVoice,
+                onTypingChanged = onChatTypingChanged,
+                onLoadOlder = onLoadOlderChatMessages,
+                onToggleMute = onToggleChatMuted,
+                onSetDisappearingTtl = onSetChatDisappearingTtl,
+                onToggleBlock = onToggleChatBlock,
+                onOpenReport = onOpenChatReport,
+                onFetchSafetyNumber = onFetchChatSafetyNumber,
+                onConsumeViewOnce = onConsumeViewOnce,
+                onComingSoon = { onShowTransientMessage("Coming Soon") }
+            )
+        }
+
+        // Chats Settings overlay
+        if (uiState.showChatsSettings) {
+            BackHandler { onSetShowChatsSettings(false) }
+            ChatsSettingsScreen(
+                onBack = { onSetShowChatsSettings(false) },
+                onOpenPinBackup = { onSetShowPinBackupDialog(true) },
+                onOpenLinkedDevices = { onSetShowLinkedDevicesSheet(true) },
+                onComingSoon = { onShowTransientMessage("Coming Soon") }
+            )
+        }
+
+        if (uiState.showPinBackupDialog) {
+            PinBackupDialog(
+                isBusy = uiState.isPinBusy,
+                errorText = uiState.pinError,
+                onSavePin = onSaveBackupPin,
+                onResetPin = onResetBackupPin,
+                onDismiss = { onSetShowPinBackupDialog(false) }
+            )
+        }
+
+        if (uiState.showPinRestorePrompt) {
+            PinRestorePromptScreen(
+                isBusy = uiState.isPinBusy,
+                errorText = uiState.pinError,
+                onRestore = onRestoreBackupPin,
+                onReset = onResetBackupPin,
+                onSkip = onDismissPinRestorePrompt
+            )
+        }
+
+        if (uiState.showLinkedDevicesSheet && onCreateLinkSession != null && onPollLinkSession != null && onApproveScannedQr != null) {
+            LinkedDevicesSheet(
+                onCreateSession = onCreateLinkSession,
+                onPollSession = onPollLinkSession,
+                onApproveScannedQr = onApproveScannedQr,
+                onFeedback = onShowTransientMessage,
+                onDismiss = { onSetShowLinkedDevicesSheet(false) }
             )
         }
 
@@ -535,6 +656,7 @@ private fun ComingSoonView(
 private fun MainBottomNavBar(
     selectedTab: MainTab,
     avatarBitmap: android.graphics.Bitmap?,
+    chatsUnreadCount: Int,
     isDark: Boolean,
     barBg: Color,
     dividerColor: Color,
@@ -639,6 +761,7 @@ private fun MainBottomNavBar(
                 selected = selectedTab == MainTab.CHATS,
                 activeColor = activeColor,
                 inactiveColor = inactiveColor,
+                badgeCount = chatsUnreadCount,
                 testTag = "nav_chats_tab",
                 onClick = { onSelectTab(MainTab.CHATS) },
                 modifier = Modifier.weight(1f)
@@ -709,7 +832,8 @@ private fun BottomNavTabItem(
     inactiveColor: Color,
     testTag: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    badgeCount: Int = 0
 ) {
     Column(
         modifier = modifier
@@ -720,12 +844,33 @@ private fun BottomNavTabItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) activeColor else inactiveColor,
-            modifier = Modifier.size(24.dp)
-        )
+        Box {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) activeColor else inactiveColor,
+                modifier = Modifier.size(24.dp)
+            )
+            if (badgeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 7.dp, y = (-4).dp)
+                        .heightIn(min = 16.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(TelefamRed)
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = label,

@@ -101,6 +101,21 @@ final class TelefamAuthClient: ObservableObject {
     private let redirectBlocker = RedirectBlockingDelegate()
     private var refreshTask: Task<StoredSession?, Never>?
 
+    var baseURLString: String {
+        baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
+    func authorizedRequest(url: URL, method: String) -> URLRequest? {
+        guard let session = sessionStore.loadSession() else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("ios", forHTTPHeaderField: "X-Client-Platform")
+        req.setValue(sessionStore.getOrCreateDeviceId(), forHTTPHeaderField: "X-Device-Id")
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
     init(sessionStore: KeychainSessionStore) {
         self.sessionStore = sessionStore
         let configured = (Bundle.main.object(forInfoDictionaryKey: "TELEFAM_API_BASE_URL") as? String)?

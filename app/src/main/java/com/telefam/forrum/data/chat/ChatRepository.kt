@@ -1,0 +1,718 @@
+package com.telefam.forrum.data.chat
+
+import android.content.Context
+import android.os.Build
+import com.telefam.forrum.data.security.SecureSessionStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Base64
+import java.util.UUID
+
+/**
+ * Coordinates offline-first E2EE chats:
+ * - Real libsignal PQXDH encryption/decryption
+ * - Room cache of decrypted messages (instant offline reads, zero spinner flash)
+ * - Persistent offline outbox + WorkManager background retry
+ * - Klipdrop GIFs/Stickers/Clips catalog
+ * - Encrypted PIN backup & recovery
+ * - QR Linked Devices ephemeral ECDH transfer
+ */
+class ChatRepository(
+    private val context: Context,
+    private val chatApi: TelefamChatApi,
+    private val db: TelefamChatDatabase,
+    private val signal: SignalProtocolManager,
+    private val sessionStore: SecureSessionStore,
+    wsBaseUrl: String
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val klipdrop = KlipdropRepository(db.klipdropDao())
+    val voiceController = VoiceAudioController(context)
+
+    val wsClient = ChatWebSocketClient(
+        baseUrl = wsBaseUrl,
+        tokenProvider = { sessionStore.currentSession()?.accessToken },
+        deviceIdProvider = { sessionStore.getOrCreateDeviceId() },
+        scope = scope
+    )
+
+    val realtimeEvents: SharedFlow<ChatRealtimeEvent> = wsClient.events
+
+    private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())
+    val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()
+
+    @Volatile
+    private var keysRegisteredForUserId: String? = null
+
+    init {
+        scope.launch {
+            wsClient.events.collect { event ->
+                val ownerId = sessionStore.currentSession()?.userId ?: return@collect
+                when (event) {
+                    is ChatRealtimeEvent.IncomingEnvelope -> {
+                        handleIncomingEnvelope(
+                            ownerId = ownerId,
+                            conversationId = event.conversationId,
+                            serverId = event.messageId,
+                            clientMessageId = event.clientMessageId,
+                            senderId = event.senderId,
+                            senderDeviceId = event.senderDeviceId,
+                            messageType = event.messageType,
+                            contentKind = event.contentKind,
+                            ciphertextB64 = event.ciphertextB64,
+                            replyToId = event.replyToId,
+                            isViewOnce = event.isViewOnce,
+                            viewOnceConsumed = false,
+                            expiresAtEpochMs = null,
+                            serverTsEpochMs = event.serverTsEpochMs
+                        )
+                    }
+                    is ChatRealtimeEvent.Typing -> {
+                        _typingPeerIds.value = if (event.isTyping) {
+                            _typingPeerIds.value + event.senderId
+                        } else {
+                            _typingPeerIds.value - event.senderId
+                        }
+                    }
+                    is ChatRealtimeEvent.ViewOnceConsumed -> {
+                        db.messageDao().shredViewOnce(event.messageId)
+                    }
+                    ChatRealtimeEvent.Connected -> {
+                        flushOutboxBlocking(ownerId)
+                    }
+                }
+            }
+        }
+    }
+
+    fun observeConversations(ownerUserId: String): Flow<List<ChatConversationEntity>> =
+        db.conversationDao().observeAll(ownerUserId)
+
+    fun observeTotalUnread(ownerUserId: String): Flow<Int> =
+        db.conversationDao().observeTotalUnread(ownerUserId)
+
+    fun observeMessages(ownerUserId: String, conversationId: String): Flow<List<ChatMessageEntity>> =
+        db.messageDao().observeMessages(ownerUserId, conversationId)
+
+    suspend fun ensureDeviceKeysUploaded(ownerUserId: String) = withContext(Dispatchers.IO) {
+        if (keysRegisteredForUserId == ownerUserId) return@withContext
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().take(60)
+        val payload = signal.buildRegistrationPayload(ownerUserId, deviceName)
+        runCatching {
+            val resp = chatApi.registerDeviceKeys(payload)
+            if (resp.isSuccessful) {
+                keysRegisteredForUserId = ownerUserId
+            }
+        }
+    }
+
+    suspend fun refreshConversations(ownerUserId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        ensureDeviceKeysUploaded(ownerUserId)
+        db.messageDao().pruneExpired(System.currentTimeMillis())
+        runCatching {
+            val resp = chatApi.listConversations()
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            val items = resp.body()?.items.orEmpty()
+            val mapped = items.map { dto ->
+                val existing = db.conversationDao().getById(ownerUserId, dto.conversationId)
+                val defaultPreview = when {
+                    dto.lastMessageIsViewOnce -> "View once voice"
+                    dto.lastMessageContentKind == "gif" -> "GIF"
+                    dto.lastMessageContentKind == "sticker" -> "Sticker"
+                    dto.lastMessageContentKind == "clip" -> "Clip"
+                    dto.lastMessageContentKind == "voice" -> "Voice message"
+                    else -> existing?.lastMessagePreview.orEmpty()
+                }
+                ChatConversationEntity(
+                    conversationId = dto.conversationId,
+                    ownerUserId = ownerUserId,
+                    peerUserId = dto.peerUserId,
+                    peerDisplayName = dto.peerDisplayName,
+                    peerUsername = dto.peerUsername,
+                    peerAvatarUrl = if (dto.isBlockedByViewer || dto.isBlockedByPeer) null else dto.peerAvatarUrl,
+                    peerNickname = dto.peerNickname,
+                    peerOnline = dto.peerOnline,
+                    peerLastActiveAtEpochMs = dto.peerLastActiveAtEpochMs,
+                    isBlockedByViewer = dto.isBlockedByViewer,
+                    isBlockedByPeer = dto.isBlockedByPeer,
+                    isMuted = dto.isMuted,
+                    disappearingTtlSec = dto.disappearingTtlSec,
+                    unreadCount = dto.unreadCount,
+                    lastMessagePreview = existing?.lastMessagePreview?.takeIf { it.isNotBlank() && dto.lastMessageContentKind == "text" } ?: defaultPreview,
+                    lastMessageKind = dto.lastMessageContentKind ?: "text",
+                    lastMessageIsViewOnce = dto.lastMessageIsViewOnce,
+                    lastMessageIsOutgoing = dto.lastMessageSenderId == ownerUserId,
+                    lastMessageStatus = existing?.lastMessageStatus ?: MessageDeliveryState.SENT.wireValue,
+                    lastMessageTsEpochMs = dto.lastMessageAtEpochMs ?: existing?.lastMessageTsEpochMs ?: 0L
+                )
+            }
+            db.conversationDao().upsertAll(mapped)
+        }
+    }
+
+    suspend fun openOrCreateConversation(
+        ownerUserId: String,
+        peerUserId: String,
+        peerDisplayName: String,
+        peerUsername: String,
+        peerAvatarUrl: String?,
+        peerNickname: String?,
+        isBlockedByViewer: Boolean,
+        isBlockedByPeer: Boolean
+    ): ChatConversationEntity = withContext(Dispatchers.IO) {
+        val local = db.conversationDao().getByPeerId(ownerUserId, peerUserId)
+        val serverId = runCatching {
+            val resp = chatApi.ensureConversation(EnsureConversationWireRequest(peerUserId))
+            if (resp.isSuccessful) resp.body()?.conversationId else null
+        }.getOrNull()
+
+        val convId = serverId ?: local?.conversationId ?: "local_${peerUserId}"
+        val entity = ChatConversationEntity(
+            conversationId = convId,
+            ownerUserId = ownerUserId,
+            peerUserId = peerUserId,
+            peerDisplayName = peerDisplayName.ifBlank { local?.peerDisplayName.orEmpty() },
+            peerUsername = peerUsername.ifBlank { local?.peerUsername.orEmpty() },
+            peerAvatarUrl = if (isBlockedByViewer || isBlockedByPeer) null else (peerAvatarUrl ?: local?.peerAvatarUrl),
+            peerNickname = peerNickname ?: local?.peerNickname,
+            peerOnline = local?.peerOnline ?: false,
+            peerLastActiveAtEpochMs = local?.peerLastActiveAtEpochMs ?: 0L,
+            isBlockedByViewer = isBlockedByViewer,
+            isBlockedByPeer = isBlockedByPeer,
+            isMuted = local?.isMuted ?: false,
+            disappearingTtlSec = local?.disappearingTtlSec ?: 0,
+            unreadCount = 0,
+            lastMessagePreview = local?.lastMessagePreview.orEmpty(),
+            lastMessageKind = local?.lastMessageKind ?: "text",
+            lastMessageIsViewOnce = local?.lastMessageIsViewOnce ?: false,
+            lastMessageIsOutgoing = local?.lastMessageIsOutgoing ?: false,
+            lastMessageStatus = local?.lastMessageStatus ?: MessageDeliveryState.SENT.wireValue,
+            lastMessageTsEpochMs = local?.lastMessageTsEpochMs ?: 0L
+        )
+        db.conversationDao().upsert(entity)
+        entity
+    }
+
+    suspend fun syncMessagesPage(
+        ownerUserId: String,
+        conversationId: String,
+        beforeEpochMs: Long? = null,
+        limit: Int = 40
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        if (conversationId.startsWith("local_")) return@withContext Result.success(false)
+        runCatching {
+            val resp = chatApi.listMessages(conversationId, beforeEpochMs, limit)
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            val body = resp.body() ?: return@runCatching false
+            for (env in body.items) {
+                handleIncomingEnvelope(
+                    ownerId = ownerUserId,
+                    conversationId = env.conversationId,
+                    serverId = env.id,
+                    clientMessageId = env.clientMessageId,
+                    senderId = env.senderId,
+                    senderDeviceId = env.senderDeviceId,
+                    messageType = env.messageType,
+                    contentKind = env.contentKind,
+                    ciphertextB64 = env.ciphertextB64,
+                    replyToId = env.replyToId,
+                    isViewOnce = env.isViewOnce,
+                    viewOnceConsumed = env.viewOnceConsumed,
+                    expiresAtEpochMs = env.expiresAtEpochMs,
+                    serverTsEpochMs = env.serverTsEpochMs
+                )
+            }
+            body.hasMore
+        }
+    }
+
+    suspend fun markConversationRead(ownerUserId: String, conversationId: String) = withContext(Dispatchers.IO) {
+        db.conversationDao().clearUnread(ownerUserId, conversationId)
+        if (!conversationId.startsWith("local_")) {
+            runCatching {
+                chatApi.markRead(conversationId, MarkReadWireRequest(System.currentTimeMillis()))
+            }
+        }
+    }
+
+    suspend fun sendMessageOfflineFirst(
+        ownerUserId: String,
+        conversation: ChatConversationEntity,
+        kind: MessageContentKind,
+        text: String = "",
+        mediaUrl: String? = null,
+        localMediaPath: String? = null,
+        durationMs: Long = 0L,
+        replyToId: String? = null,
+        replyPreview: String? = null,
+        isViewOnce: Boolean = false
+    ): ChatMessageEntity = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val clientMessageId = UUID.randomUUID().toString()
+        val expiresAt = if (conversation.disappearingTtlSec > 0) {
+            now + conversation.disappearingTtlSec * 1000L
+        } else null
+
+        val voiceB64 = if (!localMediaPath.isNullOrBlank()) {
+            runCatching {
+                val f = File(localMediaPath)
+                if (f.exists() && f.length() <= 1_400_000L) Base64.getEncoder().encodeToString(f.readBytes()) else null
+            }.getOrNull()
+        } else null
+
+        val payloadJson = JSONObject()
+            .put("kind", kind.wireValue)
+            .put("text", text)
+            .put("mediaUrl", mediaUrl ?: JSONObject.NULL)
+            .put("durationMs", durationMs)
+            .put("voiceB64", voiceB64 ?: JSONObject.NULL)
+            .put("replyPreview", replyPreview ?: JSONObject.NULL)
+            .toString()
+
+        val msgEntity = ChatMessageEntity(
+            clientMessageId = clientMessageId,
+            serverMessageId = null,
+            conversationId = conversation.conversationId,
+            ownerUserId = ownerUserId,
+            senderId = ownerUserId,
+            isOutgoing = true,
+            contentKind = kind.wireValue,
+            bodyText = text,
+            mediaUrl = mediaUrl,
+            localMediaPath = localMediaPath,
+            durationMs = durationMs,
+            replyToId = replyToId,
+            replyPreview = replyPreview,
+            isViewOnce = isViewOnce,
+            viewOnceConsumed = false,
+            deliveryState = MessageDeliveryState.PENDING_OFFLINE.wireValue,
+            expiresAtEpochMs = expiresAt,
+            timestampEpochMs = now
+        )
+        db.messageDao().upsert(msgEntity)
+        db.conversationDao().upsert(
+            conversation.copy(
+                lastMessagePreview = when {
+                    isViewOnce -> "View once voice"
+                    kind == MessageContentKind.GIF -> "GIF"
+                    kind == MessageContentKind.STICKER -> "Sticker"
+                    kind == MessageContentKind.CLIP -> "Clip"
+                    kind == MessageContentKind.VOICE -> "Voice message"
+                    else -> text
+                },
+                lastMessageKind = kind.wireValue,
+                lastMessageIsViewOnce = isViewOnce,
+                lastMessageIsOutgoing = true,
+                lastMessageStatus = MessageDeliveryState.PENDING_OFFLINE.wireValue,
+                lastMessageTsEpochMs = now
+            )
+        )
+        db.outboxDao().enqueue(
+            ChatOutboxEntity(
+                clientMessageId = clientMessageId,
+                ownerUserId = ownerUserId,
+                conversationId = conversation.conversationId,
+                recipientUserId = conversation.peerUserId,
+                contentKind = kind.wireValue,
+                plaintextJson = payloadJson,
+                localMediaPath = localMediaPath,
+                replyToId = replyToId,
+                isViewOnce = isViewOnce,
+                attempts = 0,
+                createdAtEpochMs = now
+            )
+        )
+
+        val remaining = flushOutboxBlocking(ownerUserId)
+        if (remaining > 0) {
+            ChatOutboxWorker.enqueue(context)
+        }
+        db.messageDao().getByClientId(clientMessageId) ?: msgEntity
+    }
+
+    suspend fun flushOutboxBlocking(ownerUserId: String): Int = withContext(Dispatchers.IO) {
+        val pending = db.outboxDao().listPending(ownerUserId)
+        if (pending.isEmpty()) return@withContext 0
+        ensureDeviceKeysUploaded(ownerUserId)
+        val localDeviceId = sessionStore.getOrCreateDeviceId()
+        var failedCount = 0
+
+        for (entry in pending) {
+            val sent = runCatching {
+                val bundleResp = chatApi.fetchPreKeyBundles(entry.recipientUserId)
+                if (!bundleResp.isSuccessful) error("PreKey HTTP ${bundleResp.code()}")
+                val bundles = bundleResp.body()?.devices.orEmpty()
+                if (bundles.isEmpty()) error("Recipient has no registered device")
+
+                val plainBytes = entry.plaintextJson.encodeToByteArray()
+                val envelopes = bundles.map { bundle ->
+                    val (msgType, ctB64) = signal.encryptForBundle(ownerUserId, localDeviceId, bundle, plainBytes)
+                    OutgoingEnvelopeWireDto(
+                        clientMessageId = entry.clientMessageId,
+                        recipientDeviceId = bundle.deviceId,
+                        messageType = msgType,
+                        contentKind = entry.contentKind,
+                        ciphertextB64 = ctB64,
+                        replyToId = entry.replyToId,
+                        isViewOnce = entry.isViewOnce
+                    )
+                }
+
+                val sendResp = chatApi.sendMessages(
+                    SendMessagesWireRequest(
+                        recipientUserId = entry.recipientUserId,
+                        envelopes = envelopes
+                    )
+                )
+                if (sendResp.code() == 403) {
+                    // Blocked by recipient — stop retrying
+                    db.messageDao().updateDelivery(
+                        entry.clientMessageId,
+                        MessageDeliveryState.FAILED.wireValue,
+                        null,
+                        null
+                    )
+                    db.outboxDao().remove(entry.clientMessageId)
+                    return@runCatching true
+                }
+                if (!sendResp.isSuccessful) error("Send HTTP ${sendResp.code()}")
+                val first = sendResp.body()?.stored?.firstOrNull()
+                db.messageDao().updateDelivery(
+                    clientMessageId = entry.clientMessageId,
+                    state = MessageDeliveryState.SENT.wireValue,
+                    serverId = first?.id,
+                    serverTs = first?.serverTsEpochMs
+                )
+                db.conversationDao().getById(ownerUserId, entry.conversationId)?.let { conv ->
+                    db.conversationDao().upsert(conv.copy(lastMessageStatus = MessageDeliveryState.SENT.wireValue))
+                }
+                db.outboxDao().remove(entry.clientMessageId)
+                true
+            }.getOrDefault(false)
+
+            if (!sent) {
+                db.outboxDao().incrementAttempts(entry.clientMessageId)
+                failedCount++
+            }
+        }
+        failedCount
+    }
+
+    suspend fun toggleMuted(ownerUserId: String, conversationId: String, muted: Boolean) = withContext(Dispatchers.IO) {
+        db.conversationDao().setMuted(ownerUserId, conversationId, muted)
+        if (!conversationId.startsWith("local_")) {
+            runCatching {
+                chatApi.updateSettings(conversationId, UpdateConversationSettingsWireRequest(isMuted = muted))
+            }
+        }
+    }
+
+    suspend fun setDisappearingTtl(ownerUserId: String, conversationId: String, ttlSec: Int) = withContext(Dispatchers.IO) {
+        db.conversationDao().setDisappearingTtl(ownerUserId, conversationId, ttlSec)
+        if (!conversationId.startsWith("local_")) {
+            runCatching {
+                chatApi.updateSettings(conversationId, UpdateConversationSettingsWireRequest(disappearingTtlSec = ttlSec))
+            }
+        }
+    }
+
+    suspend fun setBlockedByViewerLocal(ownerUserId: String, peerUserId: String, blocked: Boolean) = withContext(Dispatchers.IO) {
+        db.conversationDao().setBlockedByViewer(ownerUserId, peerUserId, blocked)
+    }
+
+    suspend fun consumeViewOnceMessage(message: ChatMessageEntity) = withContext(Dispatchers.IO) {
+        voiceController.shredFile(message.localMediaPath)
+        db.messageDao().shredViewOnce(message.clientMessageId)
+        val serverId = message.serverMessageId
+        if (!serverId.isNullOrBlank()) {
+            runCatching { chatApi.markViewOnceConsumed(serverId) }
+        }
+    }
+
+    suspend fun getSafetyNumber(ownerUserId: String, peerUserId: String, peerDisplayName: String): SafetyNumberInfo =
+        withContext(Dispatchers.IO) {
+            val peerKey = runCatching {
+                chatApi.fetchPreKeyBundles(peerUserId).body()?.devices?.firstOrNull()?.identityKeyPub
+            }.getOrNull()
+            signal.computeSafetyNumber(ownerUserId, peerUserId, peerDisplayName, peerKey)
+        }
+
+    suspend fun savePinBackup(ownerUserId: String, pin: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val snapshot = exportHistoryJson(ownerUserId).encodeToByteArray()
+            val blob = PinBackupCrypto.encrypt(pin, snapshot)
+            val resp = chatApi.savePinBackup(
+                PinBackupWireDto(
+                    saltB64 = blob.saltB64,
+                    iterations = blob.iterations,
+                    nonceB64 = blob.nonceB64,
+                    ciphertextB64 = blob.ciphertextB64,
+                    version = 1
+                )
+            )
+            if (!resp.isSuccessful) error("Backup failed (${resp.code()})")
+        }
+    }
+
+    suspend fun checkHasPinBackup(): Boolean = withContext(Dispatchers.IO) {
+        runCatching { chatApi.getPinBackup().isSuccessful }.getOrDefault(false)
+    }
+
+    suspend fun restoreFromPinBackup(ownerUserId: String, pin: String): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.getPinBackup()
+            if (!resp.isSuccessful) error("No backup found")
+            val dto = resp.body() ?: error("Empty backup")
+            val plaintext = PinBackupCrypto.decrypt(
+                pin,
+                PinBackupCrypto.EncryptedBackupBlob(dto.saltB64, dto.iterations, dto.nonceB64, dto.ciphertextB64)
+            ).getOrThrow()
+            importHistoryJson(ownerUserId, plaintext.decodeToString())
+        }
+    }
+
+    suspend fun resetPinBackup(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.deletePinBackup()
+            if (!resp.isSuccessful && resp.code() != 404) error("Reset failed")
+        }
+    }
+
+    suspend fun exportHistoryJson(ownerUserId: String): String = withContext(Dispatchers.IO) {
+        val messages = db.messageDao().exportRecent(ownerUserId)
+        val arr = JSONArray()
+        for (m in messages) {
+            arr.put(
+                JSONObject()
+                    .put("id", m.clientMessageId)
+                    .put("convId", m.conversationId)
+                    .put("senderId", m.senderId)
+                    .put("out", m.isOutgoing)
+                    .put("kind", m.contentKind)
+                    .put("text", m.bodyText)
+                    .put("mediaUrl", m.mediaUrl ?: JSONObject.NULL)
+                    .put("ts", m.timestampEpochMs)
+            )
+        }
+        JSONObject().put("messages", arr).toString()
+    }
+
+    suspend fun importHistoryJson(ownerUserId: String, rawJson: String): Int = withContext(Dispatchers.IO) {
+        val obj = JSONObject(rawJson)
+        val arr = obj.optJSONArray("messages") ?: return@withContext 0
+        val imported = mutableListOf<ChatMessageEntity>()
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i) ?: continue
+            imported.add(
+                ChatMessageEntity(
+                    clientMessageId = m.getString("id"),
+                    serverMessageId = null,
+                    conversationId = m.getString("convId"),
+                    ownerUserId = ownerUserId,
+                    senderId = m.getString("senderId"),
+                    isOutgoing = m.optBoolean("out", false),
+                    contentKind = m.optString("kind", "text"),
+                    bodyText = m.optString("text", ""),
+                    mediaUrl = m.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
+                    localMediaPath = null,
+                    durationMs = 0L,
+                    replyToId = null,
+                    replyPreview = null,
+                    isViewOnce = false,
+                    viewOnceConsumed = false,
+                    deliveryState = MessageDeliveryState.SENT.wireValue,
+                    expiresAtEpochMs = null,
+                    timestampEpochMs = m.optLong("ts", System.currentTimeMillis())
+                )
+            )
+        }
+        if (imported.isNotEmpty()) db.messageDao().upsertAll(imported)
+        imported.size
+    }
+
+    suspend fun createLinkSession(): Result<Pair<String, java.security.KeyPair>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val kp = QrCodeHelper.generateEphemeralKeyPair()
+            val pub = QrCodeHelper.encodePublicKey(kp)
+            val resp = chatApi.createDeviceLinkSession(DeviceLinkCreateWireRequest(pub))
+            if (!resp.isSuccessful) error("Could not start link session")
+            val token = resp.body()?.sessionToken ?: error("Missing token")
+            QrCodeHelper.buildQrPayload(token, pub) to kp
+        }
+    }
+
+    suspend fun approveScannedQr(ownerUserId: String, rawQr: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (token, peerPub) = QrCodeHelper.parseQrPayload(rawQr) ?: error("Invalid QR code")
+            val historyBytes = exportHistoryJson(ownerUserId).encodeToByteArray()
+            val payload = QrCodeHelper.encryptForPeer(peerPub, historyBytes)
+            val resp = chatApi.approveDeviceLinkSession(
+                DeviceLinkApproveWireRequest(
+                    sessionToken = token,
+                    primaryEphemeralPub = payload.primaryPublicKeyB64,
+                    transferNonceB64 = payload.nonceB64,
+                    encryptedTransferBlobB64 = payload.ciphertextB64
+                )
+            )
+            if (!resp.isSuccessful) error("QR expired")
+        }
+    }
+
+    suspend fun pollLinkSession(
+        ownerUserId: String,
+        token: String,
+        localKeyPair: java.security.KeyPair
+    ): Result<Int?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.pollDeviceLinkSession(token)
+            if (!resp.isSuccessful) error("Expired")
+            val body = resp.body() ?: return@runCatching null
+            if (body.status != "APPROVED") return@runCatching null
+            val payload = QrCodeHelper.EphemeralHandoffPayload(
+                primaryPublicKeyB64 = body.primaryEphemeralPub.orEmpty(),
+                nonceB64 = body.transferNonceB64.orEmpty(),
+                ciphertextB64 = body.encryptedTransferBlobB64.orEmpty()
+            )
+            val decrypted = QrCodeHelper.decryptFromPeer(localKeyPair, payload).getOrThrow()
+            importHistoryJson(ownerUserId, decrypted.decodeToString())
+        }
+    }
+
+    suspend fun wipeAccountData(ownerUserId: String) = withContext(Dispatchers.IO) {
+        wsClient.stop()
+        voiceController.stopPlayback()
+        voiceController.stopRecording(discard = true)
+        db.conversationDao().deleteForOwner(ownerUserId)
+        db.messageDao().deleteForOwner(ownerUserId)
+        db.outboxDao().deleteForOwner(ownerUserId)
+        signal.wipeAccountKeys(ownerUserId)
+        keysRegisteredForUserId = null
+    }
+
+    private suspend fun handleIncomingEnvelope(
+        ownerId: String,
+        conversationId: String,
+        serverId: String,
+        clientMessageId: String,
+        senderId: String,
+        senderDeviceId: String,
+        messageType: Int,
+        contentKind: String,
+        ciphertextB64: String,
+        replyToId: String?,
+        isViewOnce: Boolean,
+        viewOnceConsumed: Boolean,
+        expiresAtEpochMs: Long?,
+        serverTsEpochMs: Long
+    ) {
+        if (db.messageDao().getByClientId(clientMessageId) != null) return
+        if (viewOnceConsumed) {
+            db.messageDao().upsert(
+                ChatMessageEntity(
+                    clientMessageId = clientMessageId,
+                    serverMessageId = serverId,
+                    conversationId = conversationId,
+                    ownerUserId = ownerId,
+                    senderId = senderId,
+                    isOutgoing = senderId == ownerId,
+                    contentKind = contentKind,
+                    bodyText = "",
+                    mediaUrl = null,
+                    localMediaPath = null,
+                    durationMs = 0L,
+                    replyToId = replyToId,
+                    replyPreview = null,
+                    isViewOnce = isViewOnce,
+                    viewOnceConsumed = true,
+                    deliveryState = MessageDeliveryState.SENT.wireValue,
+                    expiresAtEpochMs = expiresAtEpochMs,
+                    timestampEpochMs = serverTsEpochMs
+                )
+            )
+            return
+        }
+
+        val localDeviceId = sessionStore.getOrCreateDeviceId()
+        val decrypted = signal.decryptEnvelope(ownerId, localDeviceId, senderId, senderDeviceId, messageType, ciphertextB64)
+            .getOrNull()
+            ?.decodeToString()
+            ?.let { raw ->
+                runCatching {
+                    val obj = JSONObject(raw)
+                    DecryptedPayload(
+                        kind = obj.optString("kind", contentKind),
+                        text = obj.optString("text", ""),
+                        mediaUrl = obj.optString("mediaUrl").takeIf { it.isNotBlank() && it != "null" },
+                        durationMs = obj.optLong("durationMs", 0L),
+                        voiceB64 = obj.optString("voiceB64").takeIf { it.isNotBlank() && it != "null" },
+                        replyPreview = obj.optString("replyPreview").takeIf { it.isNotBlank() && it != "null" }
+                    )
+                }.getOrNull()
+            } ?: DecryptedPayload(kind = contentKind, text = "Encrypted message")
+
+        val localVoicePath = decrypted.voiceB64?.let { b64 ->
+            runCatching {
+                val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
+                val f = File(dir, "in_${clientMessageId}.m4a")
+                f.writeBytes(Base64.getDecoder().decode(b64))
+                f.absolutePath
+            }.getOrNull()
+        }
+
+        val safeMediaUrl = decrypted.mediaUrl?.takeIf { KlipdropRepository.isAllowedMediaUrl(it) }
+        val msg = ChatMessageEntity(
+            clientMessageId = clientMessageId,
+            serverMessageId = serverId,
+            conversationId = conversationId,
+            ownerUserId = ownerId,
+            senderId = senderId,
+            isOutgoing = senderId == ownerId,
+            contentKind = decrypted.kind,
+            bodyText = decrypted.text,
+            mediaUrl = safeMediaUrl,
+            localMediaPath = localVoicePath,
+            durationMs = decrypted.durationMs,
+            replyToId = replyToId,
+            replyPreview = decrypted.replyPreview,
+            isViewOnce = isViewOnce,
+            viewOnceConsumed = false,
+            deliveryState = MessageDeliveryState.SENT.wireValue,
+            expiresAtEpochMs = expiresAtEpochMs,
+            timestampEpochMs = serverTsEpochMs
+        )
+        db.messageDao().upsert(msg)
+
+        db.conversationDao().getById(ownerId, conversationId)?.let { conv ->
+            val preview = when {
+                isViewOnce -> "View once voice"
+                decrypted.kind == "gif" -> "GIF"
+                decrypted.kind == "sticker" -> "Sticker"
+                decrypted.kind == "clip" -> "Clip"
+                decrypted.kind == "voice" -> "Voice message"
+                else -> decrypted.text
+            }
+            db.conversationDao().upsert(
+                conv.copy(
+                    lastMessagePreview = preview,
+                    lastMessageKind = decrypted.kind,
+                    lastMessageIsViewOnce = isViewOnce,
+                    lastMessageIsOutgoing = false,
+                    lastMessageStatus = MessageDeliveryState.SENT.wireValue,
+                    lastMessageTsEpochMs = serverTsEpochMs,
+                    unreadCount = conv.unreadCount + 1
+                )
+            )
+        }
+    }
+}

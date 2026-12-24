@@ -62,6 +62,8 @@ struct MainHomeView: View {
     @State private var contactsInitialTab: ContactsTabOption = .all
     @State private var profileStack: [UserProfileRoute] = []
     @State private var ownerSocialListKind: SocialListKind?
+    @StateObject private var chatsStore = ChatsStore()
+    @State private var activeChat: ChatConversationItem?
 
     init(
         authClient: TelefamAuthClient,
@@ -112,8 +114,9 @@ struct MainHomeView: View {
 
             VStack(spacing: 0) {
                 let isFullBleedProfile = (selectedTab == .profile && headerDestination == nil)
+                let isFullBleedChats = (selectedTab == .chats && headerDestination == nil)
 
-                if !isFullBleedProfile {
+                if !isFullBleedProfile && !isFullBleedChats {
                     // Header bar matching uploaded screenshot (no fake notification counts)
                     if let headerDest = headerDestination {
                         HStack(spacing: 6) {
@@ -230,6 +233,12 @@ struct MainHomeView: View {
                                 .padding(.bottom, 10)
                         }
                     }
+                } else if isFullBleedChats {
+                    ChatsView(store: chatsStore) { convo in
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            activeChat = convo
+                        }
+                    }
                 } else {
                     // Clean Coming Soon state — zero fake posts, stories, or counts
                     Spacer()
@@ -314,14 +323,27 @@ struct MainHomeView: View {
                         }
                         .accessibilityLabel("Create post")
 
-                        BottomBarItem(
-                            title: "Chats",
-                            systemName: "ellipsis.message",
-                            selected: selectedTab == .chats,
-                            inactiveColor: inactiveColor
-                        ) {
-                            selectedTab = .chats
-                            headerDestination = nil
+                        ZStack(alignment: .topTrailing) {
+                            BottomBarItem(
+                                title: "Chats",
+                                systemName: "ellipsis.message",
+                                selected: selectedTab == .chats,
+                                inactiveColor: inactiveColor
+                            ) {
+                                selectedTab = .chats
+                                headerDestination = nil
+                                chatsStore.clearTabBadgeOnly()
+                            }
+                            if chatsStore.visibleTabBadge > 0 {
+                                Text("\(min(chatsStore.visibleTabBadge, 99))")
+                                    .font(.inter(10, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 5)
+                                    .frame(minWidth: 16, minHeight: 16)
+                                    .background(Color.telefamRed)
+                                    .clipShape(Capsule())
+                                    .offset(x: -14, y: 2)
+                            }
                         }
 
                         Button {
@@ -384,6 +406,29 @@ struct MainHomeView: View {
                 )
                 .zIndex(10)
             }
+
+            if let chat = activeChat {
+                ChatRoomView(
+                    store: chatsStore,
+                    conversation: chat,
+                    onBack: {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) {
+                            activeChat = nil
+                        }
+                    },
+                    onOpenPeerProfile: {
+                        openUserProfile(
+                            UserProfileRoute(
+                                userId: chat.peerUserId,
+                                username: chat.peerUsername,
+                                seedDisplayName: chat.effectiveDisplayName
+                            )
+                        )
+                    }
+                )
+                .transition(.move(edge: .trailing))
+                .zIndex(9)
+            }
         }
         .sheet(item: $ownerSocialListKind) { kind in
             SocialListSheetView(
@@ -406,9 +451,11 @@ struct MainHomeView: View {
         }
         .task {
             authClient.startRealtimeStream()
+            chatsStore.attach(authClient: authClient, ownerUserId: ownerUserId)
         }
         .onDisappear {
             authClient.stopRealtimeStream()
+            chatsStore.detachAndWipe()
         }
     }
 

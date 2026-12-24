@@ -9,6 +9,14 @@ import com.telefam.forrum.data.auth.AuthRepository
 import com.telefam.forrum.data.auth.AuthResult
 import com.telefam.forrum.data.auth.GoogleSignInHelper
 import com.telefam.forrum.data.auth.GoogleSignInResult
+import com.telefam.forrum.data.chat.ChatConversationEntity
+import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.ChatRepository
+import com.telefam.forrum.data.chat.KlipdropItem
+import com.telefam.forrum.data.chat.MessageContentKind
+import com.telefam.forrum.data.chat.SafetyNumberInfo
+import com.telefam.forrum.data.chat.SignalProtocolManager
+import com.telefam.forrum.data.chat.TelefamChatDatabase
 import com.telefam.forrum.data.contacts.ContactUser
 import com.telefam.forrum.data.contacts.ContactsFetchResult
 import com.telefam.forrum.data.contacts.ContactsLocalStore
@@ -173,7 +181,22 @@ data class TelefamUiState(
     val isVisitedFollowPending: Boolean = false,
     val socialListSheet: SocialListSheetState? = null,
     val reportDialog: ReportDialogState? = null,
-    val transientMessage: String? = null
+    val transientMessage: String? = null,
+    // E2EE Chats state
+    val conversations: List<ChatConversationEntity> = emptyList(),
+    val activeConversationId: String? = null,
+    val activeChatMessages: List<ChatMessageEntity> = emptyList(),
+    val typingPeerIds: Set<String> = emptySet(),
+    val totalChatUnread: Int = 0,
+    val chatsTabBadgeCleared: Boolean = false,
+    val isChatsLoading: Boolean = false,
+    val isChatsRefreshing: Boolean = false,
+    val showChatsSettings: Boolean = false,
+    val showPinBackupDialog: Boolean = false,
+    val showPinRestorePrompt: Boolean = false,
+    val showLinkedDevicesSheet: Boolean = false,
+    val isPinBusy: Boolean = false,
+    val pinError: String? = null
 ) {
     val isAuthBusy: Boolean
         get() = isSendingOtp || isGoogleLoading || isVerifyingOtp
@@ -207,6 +230,16 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         allowHttpInDebug = com.example.BuildConfig.DEBUG
     )
     private val realtimeClient = TelefamRealtimeClient(sessionStore)
+    private val chatDatabase = TelefamChatDatabase.getInstance(application)
+    private val signalManager = SignalProtocolManager(application)
+    val chatRepository = ChatRepository(
+        context = application,
+        chatApi = apiClient.chatApi,
+        db = chatDatabase,
+        signal = signalManager,
+        sessionStore = sessionStore,
+        wsBaseUrl = apiClient.apiBaseUrl
+    )
     private val googleSignInHelper = GoogleSignInHelper()
     private val imageDownloadClient = okhttp3.OkHttpClient.Builder()
         .followRedirects(false)
@@ -232,6 +265,9 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     private var socialListJob: Job? = null
     private var realtimeJob: Job? = null
     private var toastClearJob: Job? = null
+    private var chatsObserveJob: Job? = null
+    private var activeMessagesJob: Job? = null
+    private var typingObserveJob: Job? = null
 
     init {
         networkMonitor.start()
@@ -602,13 +638,296 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(selectedTab = tab, headerDestination = null) }
-        if (tab == MainTab.PROFILE) {
-            val ownerId = sessionStore.currentSession()?.userId
-            if (ownerId != null) {
+        _uiState.update { state ->
+            state.copy(
+                selectedTab = tab,
+                headerDestination = null,
+                chatsTabBadgeCleared = if (tab == MainTab.CHATS) true else state.chatsTabBadgeCleared
+            )
+        }
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        when (tab) {
+            MainTab.PROFILE -> {
                 hydrateOwnerProfileFromCache(ownerId)
                 refreshOwnerProfile(isPullToRefresh = false)
             }
+            MainTab.CHATS -> {
+                startChatsObservers(ownerId)
+                refreshChats(isPullToRefresh = false)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun startChatsObservers(ownerId: String) {
+        if (chatsObserveJob == null) {
+            chatsObserveJob = viewModelScope.launch {
+                chatRepository.observeConversations(ownerId).collect { list ->
+                    _uiState.update { it.copy(conversations = list) }
+                }
+            }
+            viewModelScope.launch {
+                chatRepository.observeTotalUnread(ownerId).collect { total ->
+                    _uiState.update { state ->
+                        val resetCleared = total > state.totalChatUnread
+                        state.copy(
+                            totalChatUnread = total,
+                            chatsTabBadgeCleared = if (resetCleared) false else state.chatsTabBadgeCleared
+                        )
+                    }
+                }
+            }
+        }
+        if (typingObserveJob == null) {
+            typingObserveJob = viewModelScope.launch {
+                chatRepository.typingPeerIds.collect { ids ->
+                    _uiState.update { it.copy(typingPeerIds = ids) }
+                }
+            }
+        }
+        chatRepository.wsClient.start()
+    }
+
+    fun refreshChats(isPullToRefresh: Boolean = true) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        startChatsObservers(ownerId)
+        _uiState.update {
+            it.copy(
+                isChatsRefreshing = isPullToRefresh,
+                isChatsLoading = !isPullToRefresh && it.conversations.isEmpty()
+            )
+        }
+        viewModelScope.launch {
+            chatRepository.refreshConversations(ownerId)
+            _uiState.update { it.copy(isChatsRefreshing = false, isChatsLoading = false) }
+        }
+    }
+
+    fun openConversation(conv: ChatConversationEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        activeMessagesJob?.cancel()
+        _uiState.update { it.copy(activeConversationId = conv.conversationId, activeChatMessages = emptyList()) }
+        activeMessagesJob = viewModelScope.launch {
+            chatRepository.observeMessages(ownerId, conv.conversationId).collect { msgs ->
+                _uiState.update { it.copy(activeChatMessages = msgs) }
+            }
+        }
+        viewModelScope.launch {
+            chatRepository.markConversationRead(ownerId, conv.conversationId)
+            chatRepository.syncMessagesPage(ownerId, conv.conversationId, beforeEpochMs = null, limit = 40)
+        }
+    }
+
+    fun openChatFromVisitedProfile() {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val visited = _uiState.value.activeVisitedProfile ?: return
+        startChatsObservers(ownerId)
+        viewModelScope.launch {
+            val conv = chatRepository.openOrCreateConversation(
+                ownerUserId = ownerId,
+                peerUserId = visited.userId,
+                peerDisplayName = visited.displayName,
+                peerUsername = visited.username,
+                peerAvatarUrl = if (visited.isBlockedByViewer || visited.isBlockedByTarget) null else visited.avatarUrl,
+                peerNickname = visited.nickname,
+                isBlockedByViewer = visited.isBlockedByViewer,
+                isBlockedByPeer = visited.isBlockedByTarget
+            )
+            _uiState.update { it.copy(selectedTab = MainTab.CHATS, headerDestination = null, profileStack = emptyList()) }
+            openConversation(conv)
+        }
+    }
+
+    fun closeChatRoom() {
+        activeMessagesJob?.cancel()
+        activeMessagesJob = null
+        _uiState.update { it.copy(activeConversationId = null, activeChatMessages = emptyList()) }
+    }
+
+    fun sendChatText(text: String, replyTo: ChatMessageEntity?) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        viewModelScope.launch {
+            chatRepository.sendMessageOfflineFirst(
+                ownerUserId = ownerId,
+                conversation = conv,
+                kind = MessageContentKind.TEXT,
+                text = text,
+                replyToId = replyTo?.clientMessageId,
+                replyPreview = replyTo?.bodyText?.takeIf { it.isNotBlank() } ?: replyTo?.contentKind?.uppercase()
+            )
+        }
+    }
+
+    fun sendChatKlipdrop(item: KlipdropItem, replyTo: ChatMessageEntity?) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        val kind = when (item.category.lowercase()) {
+            "stickers", "sticker" -> MessageContentKind.STICKER
+            "clips", "clip" -> MessageContentKind.CLIP
+            else -> MessageContentKind.GIF
+        }
+        viewModelScope.launch {
+            chatRepository.sendMessageOfflineFirst(
+                ownerUserId = ownerId,
+                conversation = conv,
+                kind = kind,
+                text = item.title,
+                mediaUrl = item.fullUrl,
+                replyToId = replyTo?.clientMessageId,
+                replyPreview = replyTo?.bodyText
+            )
+        }
+    }
+
+    fun sendChatVoice(file: java.io.File, durationMs: Long, isViewOnce: Boolean) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        viewModelScope.launch {
+            chatRepository.sendMessageOfflineFirst(
+                ownerUserId = ownerId,
+                conversation = conv,
+                kind = if (isViewOnce) MessageContentKind.VOICE_VIEW_ONCE else MessageContentKind.VOICE,
+                localMediaPath = file.absolutePath,
+                durationMs = durationMs,
+                isViewOnce = isViewOnce
+            )
+        }
+    }
+
+    fun sendChatTyping(isTyping: Boolean) {
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        chatRepository.wsClient.sendTyping(conv.peerUserId, isTyping)
+    }
+
+    fun loadOlderChatMessages() {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        val oldestTs = _uiState.value.activeChatMessages.firstOrNull()?.timestampEpochMs ?: return
+        viewModelScope.launch {
+            chatRepository.syncMessagesPage(ownerId, convId, beforeEpochMs = oldestTs, limit = 40)
+        }
+    }
+
+    fun toggleChatMuted(muted: Boolean) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        viewModelScope.launch {
+            chatRepository.toggleMuted(ownerId, convId, muted)
+        }
+    }
+
+    fun setChatDisappearingTtl(ttlSec: Int) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        viewModelScope.launch {
+            chatRepository.setDisappearingTtl(ownerId, convId, ttlSec)
+        }
+    }
+
+    fun toggleChatPeerBlock(block: Boolean) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        viewModelScope.launch {
+            val ok = userProfileRepository.setBlocked(ownerId, conv.peerUserId, block).isSuccess
+            if (ok) {
+                chatRepository.setBlockedByViewerLocal(ownerId, conv.peerUserId, block)
+                showTransientMessage(if (block) "Blocked" else "Unblocked")
+            }
+        }
+    }
+
+    fun openActiveChatPeerProfile() {
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        closeChatRoom()
+        openUserProfile(
+            ContactUser(
+                userId = conv.peerUserId,
+                displayName = conv.peerDisplayName,
+                username = conv.peerUsername,
+                avatarUrl = if (conv.isBlocked) null else conv.peerAvatarUrl,
+                nickname = conv.peerNickname
+            )
+        )
+    }
+
+    fun openReportForActiveChat() {
+        val convId = _uiState.value.activeConversationId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId } ?: return
+        _uiState.update {
+            it.copy(
+                reportDialog = ReportDialogState(
+                    targetUserId = conv.peerUserId,
+                    targetDisplayName = conv.effectiveDisplayName,
+                    targetUsername = conv.peerUsername,
+                    idempotencyKey = UUID.randomUUID().toString()
+                )
+            )
+        }
+    }
+
+    suspend fun fetchActiveChatSafetyNumber(): SafetyNumberInfo {
+        val ownerId = sessionStore.currentSession()?.userId.orEmpty()
+        val convId = _uiState.value.activeConversationId.orEmpty()
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == convId }
+        return chatRepository.getSafetyNumber(
+            ownerUserId = ownerId,
+            peerUserId = conv?.peerUserId.orEmpty(),
+            peerDisplayName = conv?.effectiveDisplayName.orEmpty()
+        )
+    }
+
+    fun consumeViewOnce(msg: ChatMessageEntity) {
+        viewModelScope.launch { chatRepository.consumeViewOnceMessage(msg) }
+    }
+
+    fun setShowChatsSettings(show: Boolean) { _uiState.update { it.copy(showChatsSettings = show) } }
+    fun setShowPinBackupDialog(show: Boolean) { _uiState.update { it.copy(showPinBackupDialog = show, pinError = null) } }
+    fun setShowLinkedDevicesSheet(show: Boolean) { _uiState.update { it.copy(showLinkedDevicesSheet = show) } }
+    fun dismissPinRestorePrompt() { _uiState.update { it.copy(showPinRestorePrompt = false, pinError = null) } }
+
+    fun saveBackupPin(pin: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        _uiState.update { it.copy(isPinBusy = true, pinError = null) }
+        viewModelScope.launch {
+            chatRepository.savePinBackup(ownerId, pin)
+                .onSuccess {
+                    _uiState.update { it.copy(isPinBusy = false, showPinBackupDialog = false) }
+                    showTransientMessage("Backup saved")
+                }
+                .onFailure {
+                    _uiState.update { it.copy(isPinBusy = false, pinError = "Could not save backup") }
+                }
+        }
+    }
+
+    fun restoreBackupPin(pin: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        _uiState.update { it.copy(isPinBusy = true, pinError = null) }
+        viewModelScope.launch {
+            chatRepository.restoreFromPinBackup(ownerId, pin)
+                .onSuccess { count ->
+                    _uiState.update { it.copy(isPinBusy = false, showPinRestorePrompt = false) }
+                    showTransientMessage("Restored $count messages")
+                }
+                .onFailure {
+                    _uiState.update { it.copy(isPinBusy = false, pinError = "Incorrect PIN") }
+                }
+        }
+    }
+
+    fun resetBackupPin() {
+        _uiState.update { it.copy(isPinBusy = true, pinError = null) }
+        viewModelScope.launch {
+            chatRepository.resetPinBackup()
+            _uiState.update { it.copy(isPinBusy = false, showPinBackupDialog = false, showPinRestorePrompt = false) }
+            showTransientMessage("PIN reset")
         }
     }
 
@@ -1594,7 +1913,11 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                 contactsLocalStore.clearForUser(previousUserId)
                 ownerProfileLocalStore.clearUser(previousUserId)
                 userProfileLocalStore.clearUser(previousUserId)
+                chatRepository.wipeAccountData(previousUserId)
             }
+            chatsObserveJob?.cancel(); chatsObserveJob = null
+            activeMessagesJob?.cancel(); activeMessagesJob = null
+            typingObserveJob?.cancel(); typingObserveJob = null
             repository.logout()
             countdownJob?.cancel()
             contactsSearchJob?.cancel()

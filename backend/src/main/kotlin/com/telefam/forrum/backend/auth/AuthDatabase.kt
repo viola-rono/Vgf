@@ -2048,6 +2048,19 @@ class AuthDatabase(
         }
     }
 
+    fun <T> borrowConnection(block: (Connection) -> T): T {
+        dataSource.connection.use { conn ->
+            try {
+                val result = block(conn)
+                conn.commit()
+                return result
+            } catch (t: Throwable) {
+                runCatching { conn.rollback() }
+                throw t
+            }
+        }
+    }
+
     override fun close() {
         dataSource.close()
     }
