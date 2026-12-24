@@ -300,7 +300,7 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                        lm.sender_id AS last_msg_sender_id
                 FROM chat_conversations c
                 JOIN users u ON u.id = CASE WHEN c.user_a_id = ? THEN c.user_b_id ELSE c.user_a_id END
-                LEFT JOIN user_nicknames un ON un.owner_id = ? AND un.target_id = u.id
+                LEFT JOIN user_nicknames un ON un.viewer_id = ? AND un.target_id = u.id
                 LEFT JOIN chat_user_settings s ON s.user_id = ? AND s.conversation_id = c.id
                 LEFT JOIN LATERAL (
                     SELECT id, server_ts, content_kind, is_view_once, sender_id
@@ -580,6 +580,54 @@ class ChatDatabase(private val authDb: AuthDatabase) {
             }
         }
         items
+    }
+
+    fun getMessageEnvelope(
+        userId: UUID,
+        deviceId: String,
+        messageId: UUID
+    ): ChatMessageEnvelopeRecord? = withUserRls(userId) { conn ->
+        conn.prepareStatement(
+            """
+            SELECT id, conversation_id, client_message_id, sender_id, sender_device_id,
+                   recipient_id, recipient_device_id, message_type, content_kind,
+                   ciphertext_b64, reply_to_id, is_view_once, view_once_consumed_at,
+                   expires_at, server_ts
+            FROM chat_messages
+            WHERE id = ?
+              AND recipient_id = ?
+              AND recipient_device_id = ?
+              AND (expires_at IS NULL OR expires_at > NOW())
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, messageId)
+            stmt.setObject(2, userId)
+            stmt.setString(3, deviceId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else {
+                    val consumed = rs.getTimestamp("view_once_consumed_at") != null
+                    ChatMessageEnvelopeRecord(
+                        id = rs.getObject("id", UUID::class.java),
+                        conversationId = rs.getObject("conversation_id", UUID::class.java),
+                        clientMessageId = rs.getString("client_message_id"),
+                        senderId = rs.getObject("sender_id", UUID::class.java),
+                        senderDeviceId = rs.getString("sender_device_id"),
+                        recipientId = rs.getObject("recipient_id", UUID::class.java),
+                        recipientDeviceId = rs.getString("recipient_device_id"),
+                        messageType = rs.getInt("message_type"),
+                        contentKind = rs.getString("content_kind"),
+                        ciphertextB64 = if (consumed) "" else rs.getString("ciphertext_b64"),
+                        replyToId = rs.getString("reply_to_id"),
+                        isViewOnce = rs.getBoolean("is_view_once"),
+                        viewOnceConsumed = consumed,
+                        expiresAtEpochMs = rs.getTimestamp("expires_at")?.toInstant()?.toEpochMilli(),
+                        serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli()
+                    )
+                }
+            }
+        }
     }
 
     fun markConversationRead(userId: UUID, conversationId: UUID, readUpToEpochMs: Long) =

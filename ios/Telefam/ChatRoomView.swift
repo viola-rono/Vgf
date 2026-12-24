@@ -54,7 +54,7 @@ struct ChatRoomView: View {
                             }
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(conversation.effectiveDisplayName)
-                                    .font(.inter(14, weight: .semibold))
+                                    .font(.inter(16, weight: .bold))
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
                                 Text(conversation.isBlockedByViewer ? "blocked" : (conversation.isTyping ? "typing…" : (conversation.isOnline ? "online" : "last seen recently")))
@@ -245,8 +245,15 @@ struct ChatRoomView: View {
             }
         }
         .onAppear {
+            TelefamPushManager.shared.activeConversationId = conversation.conversationId
+            TelefamPushManager.shared.clearConversationNotifications(conversation.conversationId)
             store.markRead(conversationId: conversation.conversationId)
             Task { greetingSticker = await KlipdropClient.shared.greetingSticker() }
+        }
+        .onDisappear {
+            if TelefamPushManager.shared.activeConversationId == conversation.conversationId {
+                TelefamPushManager.shared.activeConversationId = nil
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)) { _ in
             isScreenCaptured = UIScreen.main.isCaptured
@@ -286,9 +293,31 @@ struct ChatRoomView: View {
                         .foregroundColor(msg.isFromMe ? .white : .primary)
                 }
                 if msg.isFromMe {
-                    Image(systemName: msg.status == .pending ? "clock" : "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.85))
+                    if msg.status == .failed {
+                        Button {
+                            Task {
+                                await chatsStore.retryMessage(
+                                    conversationId: conversation.conversationId,
+                                    peerUserId: conversation.peerUserId,
+                                    messageId: msg.messageId
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(minWidth: 44, minHeight: 28, alignment: .trailing)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Retry")
+                    } else {
+                        Image(systemName: msg.status == .pending ? "clock" : "checkmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
                 }
             }
             .padding(.horizontal, msg.msgType == .sticker ? 4 : 12)

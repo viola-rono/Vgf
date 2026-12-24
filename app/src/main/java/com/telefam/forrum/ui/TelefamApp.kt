@@ -187,6 +187,7 @@ fun TelefamApp(
                     onOpenChatReport = viewModel::openReportForActiveChat,
                     onFetchChatSafetyNumber = viewModel::fetchActiveChatSafetyNumber,
                     onConsumeViewOnce = viewModel::consumeViewOnce,
+                    onRetryChatMessage = viewModel::retryChatMessage,
                     onSetShowChatsSettings = viewModel::setShowChatsSettings,
                     onSetShowPinBackupDialog = viewModel::setShowPinBackupDialog,
                     onSetShowLinkedDevicesSheet = viewModel::setShowLinkedDevicesSheet,
@@ -202,7 +203,11 @@ fun TelefamApp(
                     onApproveScannedQr = { raw ->
                         val ownerId = uiState.session?.userId.orEmpty()
                         viewModel.chatRepository.approveScannedQr(ownerId, raw)
-                    }
+                    },
+                    onSelectThemeMode = viewModel::setThemeMode,
+                    onUpdateNotificationPreferences = viewModel::updateNotificationPreferences,
+                    onNotificationPermissionResult = viewModel::onNotificationPermissionResult,
+                    onSignOut = viewModel::signOut
                 )
             }
         }

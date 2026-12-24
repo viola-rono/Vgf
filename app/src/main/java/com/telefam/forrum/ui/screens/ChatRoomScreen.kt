@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -132,6 +133,7 @@ fun ChatRoomScreen(
     onOpenReport: () -> Unit,
     onFetchSafetyNumber: suspend () -> SafetyNumberInfo,
     onConsumeViewOnce: (ChatMessageEntity) -> Unit,
+    onRetryMessage: (ChatMessageEntity) -> Unit = {},
     onComingSoon: () -> Unit
 ) {
     val context = LocalContext.current
@@ -172,7 +174,7 @@ fun ChatRoomScreen(
 
     val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
-            voiceController.startRecording().onSuccess { isRecording = true }
+            voiceController.startRecording(conversation.ownerUserId).onSuccess { isRecording = true }
         }
     }
 
@@ -218,17 +220,19 @@ fun ChatRoomScreen(
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.88f else 0.94f),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.90f else 0.94f),
+                    contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                     shadowElevation = 2.dp
                 ) {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("chat_room_back_button")) {
-                        Icon(LucideIcons.ChevronLeft, contentDescription = "Back", tint = MaterialTheme.colorScheme.onSurface)
+                        Icon(LucideIcons.ChevronLeft, contentDescription = "Back", tint = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface)
                     }
                 }
 
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.88f else 0.94f),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.90f else 0.94f),
+                    contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                     shadowElevation = 2.dp,
                     modifier = Modifier
                         .weight(1f)
@@ -257,9 +261,12 @@ fun ChatRoomScreen(
                                     )
                                 } else {
                                     Text(
-                                        conversation.effectiveDisplayName.take(1).uppercase(),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp
+                                        text = conversation.effectiveDisplayName.take(1).uppercase(),
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp
+                                        ),
+                                        color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -278,7 +285,12 @@ fun ChatRoomScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = conversation.effectiveDisplayName,
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.1).sp
+                                ),
+                                color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1
                             )
                             val status = when {
@@ -301,7 +313,8 @@ fun ChatRoomScreen(
 
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.88f else 0.94f),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.90f else 0.94f),
+                    contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                     shadowElevation = 2.dp
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -331,7 +344,8 @@ fun ChatRoomScreen(
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Surface(
                             shape = RoundedCornerShape(22.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.78f else 0.88f),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.84f else 0.90f),
+                            contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.widthIn(max = 260.dp).padding(16.dp)
                         ) {
                             Column(
@@ -339,7 +353,11 @@ fun ChatRoomScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("No messages here yet...", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text(
+                                    text = "No messages here yet...",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold, fontSize = 15.sp),
+                                    color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
                                 Text(
                                     "Send a message or tap the greeting below.",
                                     style = MaterialTheme.typography.bodySmall,
@@ -388,7 +406,8 @@ fun ChatRoomScreen(
                                         onStateChanged = { playingMessageId = it }
                                     )
                                 },
-                                onReply = { replyTarget = msg }
+                                onReply = { replyTarget = msg },
+                                onRetry = { onRetryMessage(msg) }
                             )
                         }
                     }
@@ -400,10 +419,15 @@ fun ChatRoomScreen(
                         Surface(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                            contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                             shadowElevation = 3.dp
                         ) {
                             IconButton(onClick = { scope.launch { listState.animateScrollToItem(messages.lastIndex) } }) {
-                                Icon(LucideIcons.ChevronDown, contentDescription = "Scroll to bottom")
+                                Icon(
+                                    LucideIcons.ChevronDown,
+                                    contentDescription = "Scroll to bottom",
+                                    tint = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
                             }
                         }
                     }
@@ -424,9 +448,20 @@ fun ChatRoomScreen(
                     ) {
                         Icon(LucideIcons.Reply, contentDescription = null, tint = TelefamRed, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(rt.bodyText.ifBlank { rt.contentKind.uppercase() }, maxLines = 1, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = rt.bodyText.ifBlank { rt.contentKind.uppercase() },
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+                        )
                         IconButton(onClick = { replyTarget = null }) {
-                            Icon(LucideIcons.X, contentDescription = "Cancel reply", modifier = Modifier.size(16.dp))
+                            Icon(
+                                LucideIcons.X,
+                                contentDescription = "Cancel reply",
+                                tint = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }
@@ -460,6 +495,7 @@ fun ChatRoomScreen(
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.95f),
+                        contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     ) {
                         Row(
@@ -469,7 +505,12 @@ fun ChatRoomScreen(
                             IconButton(onClick = { voiceController.shredFile(file.absolutePath); pendingVoice = null; voiceViewOnce = false }) {
                                 Icon(LucideIcons.Trash2, contentDescription = "Discard voice", tint = TelefamRed, modifier = Modifier.size(18.dp))
                             }
-                            Text("${(durMs / 1000L).coerceAtLeast(1)}s", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                            Text(
+                                text = "${(durMs / 1000L).coerceAtLeast(1)}s",
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
@@ -514,7 +555,8 @@ fun ChatRoomScreen(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.90f else 0.96f),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = if (isDark) 0.92f else 0.96f),
+                        contentColor = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                         shadowElevation = 2.dp,
                         modifier = Modifier.weight(1f)
                     ) {
@@ -589,7 +631,7 @@ fun ChatRoomScreen(
                                                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                                 return@detectTapGestures
                                             }
-                                            voiceController.startRecording().onSuccess { isRecording = true }
+                                            voiceController.startRecording(conversation.ownerUserId).onSuccess { isRecording = true }
                                             tryAwaitRelease()
                                             val recorded = voiceController.stopRecording(discard = false)
                                             isRecording = false
@@ -650,7 +692,8 @@ private fun ChatMessageBubble(
     imageLoader: coil.ImageLoader,
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
-    onReply: () -> Unit
+    onReply: () -> Unit,
+    onRetry: () -> Unit
 ) {
     var bubbleYFraction by remember { mutableFloatStateOf(0.5f) }
     val topColor = scrollReactiveBubbleColor(bubbleYFraction)
@@ -686,7 +729,7 @@ private fun ChatMessageBubble(
                         .clip(RoundedCornerShape(18.dp))
                 )
                 Spacer(modifier = Modifier.height(2.dp))
-                MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, Color.White.copy(alpha = 0.9f), inOverlay = true)
+                MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, Color.White.copy(alpha = 0.9f), inOverlay = true, onRetry = onRetry)
             }
         } else {
             val bubbleMod = if (msg.isOutgoing) {
@@ -694,7 +737,7 @@ private fun ChatMessageBubble(
             } else {
                 Modifier.background(if (isDark) Color(0xFF1F1F26) else Color.White, RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp))
             }
-            val textColor = if (msg.isOutgoing) Color.White else MaterialTheme.colorScheme.onSurface
+            val textColor = if (msg.isOutgoing) Color.White else if (isDark) Color(0xFFF5F5F7) else Color(0xFF141418)
             Column(
                 modifier = Modifier
                     .widthIn(max = 285.dp)
@@ -751,7 +794,7 @@ private fun ChatMessageBubble(
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Box(modifier = Modifier.align(Alignment.End)) {
-                    MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, textColor.copy(alpha = 0.78f), inOverlay = false)
+                    MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, textColor.copy(alpha = 0.78f), inOverlay = false, onRetry = onRetry)
                 }
             }
         }
@@ -764,27 +807,58 @@ private fun MessageMetaRow(
     isOutgoing: Boolean,
     deliveryState: String,
     tint: Color,
-    inOverlay: Boolean
+    inOverlay: Boolean,
+    onRetry: () -> Unit = {}
 ) {
+    val isFailed = isOutgoing && deliveryState == MessageDeliveryState.FAILED.wireValue
+    val isPending = isOutgoing && deliveryState == MessageDeliveryState.PENDING_OFFLINE.wireValue
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
-        modifier = if (inOverlay) {
+        modifier = (if (inOverlay) {
             Modifier.clip(RoundedCornerShape(50)).background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 7.dp, vertical = 2.dp)
-        } else Modifier
+        } else Modifier).let { base ->
+            if (isFailed) {
+                base
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onRetry)
+            } else base
+        }
     ) {
         Text(timeStr, fontSize = 10.sp, color = tint)
         if (isOutgoing) {
-            Icon(
-                imageVector = if (deliveryState == MessageDeliveryState.PENDING_OFFLINE.wireValue) {
-                    LucideIcons.Clock
-                } else {
-                    LucideIcons.Check
-                },
-                contentDescription = if (deliveryState == MessageDeliveryState.PENDING_OFFLINE.wireValue) "Pending" else "Sent",
-                tint = tint,
-                modifier = Modifier.size(12.dp)
-            )
+            when {
+                isFailed -> {
+                    Icon(
+                        imageVector = LucideIcons.AlertCircle,
+                        contentDescription = "Failed",
+                        tint = Color(0xFFFFD1D6),
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Icon(
+                        imageVector = LucideIcons.RefreshCw,
+                        contentDescription = "Retry",
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                isPending -> {
+                    Icon(
+                        imageVector = LucideIcons.Clock,
+                        contentDescription = "Pending",
+                        tint = tint,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                else -> {
+                    Icon(
+                        imageVector = LucideIcons.Check,
+                        contentDescription = "Sent",
+                        tint = tint,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
         }
     }
 }

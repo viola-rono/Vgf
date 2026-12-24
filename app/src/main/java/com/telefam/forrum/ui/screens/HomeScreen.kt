@@ -1,6 +1,10 @@
 package com.telefam.forrum.ui.screens
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -38,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +54,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -71,6 +77,8 @@ import com.telefam.forrum.data.chat.KlipdropItem
 import com.telefam.forrum.data.chat.KlipdropRepository
 import com.telefam.forrum.data.chat.SafetyNumberInfo
 import com.telefam.forrum.data.chat.VoiceAudioController
+import com.telefam.forrum.data.push.NotificationPreferences
+import com.telefam.forrum.data.push.TelefamNotificationManager
 import com.telefam.forrum.ui.components.ChatsSettingsScreen
 import com.telefam.forrum.ui.components.LinkedDevicesSheet
 import com.telefam.forrum.ui.components.OfflineStatusBanner
@@ -84,6 +92,7 @@ import com.telefam.forrum.ui.icons.LucideIcons
 import com.telefam.forrum.ui.theme.TelefamRed
 import com.telefam.forrum.ui.theme.TelefamRedBright
 import com.telefam.forrum.ui.theme.TelefamRedDeep
+import com.telefam.forrum.ui.theme.ThemeMode
 import com.telefam.forrum.ui.viewmodel.HeaderDestination
 import com.telefam.forrum.ui.viewmodel.MainTab
 import com.telefam.forrum.ui.viewmodel.TelefamUiState
@@ -154,6 +163,7 @@ fun HomeScreen(
     onOpenChatReport: () -> Unit = {},
     onFetchChatSafetyNumber: (suspend () -> SafetyNumberInfo)? = null,
     onConsumeViewOnce: (ChatMessageEntity) -> Unit = {},
+    onRetryChatMessage: (ChatMessageEntity) -> Unit = {},
     onSetShowChatsSettings: (Boolean) -> Unit = {},
     onSetShowPinBackupDialog: (Boolean) -> Unit = {},
     onSetShowLinkedDevicesSheet: (Boolean) -> Unit = {},
@@ -164,8 +174,34 @@ fun HomeScreen(
     onCreateLinkSession: (suspend () -> Result<Pair<String, java.security.KeyPair>>)? = null,
     onPollLinkSession: (suspend (String, java.security.KeyPair) -> Result<Int?>)? = null,
     onApproveScannedQr: (suspend (String) -> Result<Unit>)? = null,
+    onSelectThemeMode: (ThemeMode) -> Unit = {},
+    onUpdateNotificationPreferences: (NotificationPreferences) -> Unit = {},
+    onNotificationPermissionResult: (Boolean) -> Unit = {},
+    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        onNotificationPermissionResult(granted)
+    }
+
+    LaunchedEffect(uiState.shouldPromptNotificationPermission) {
+        if (uiState.shouldPromptNotificationPermission) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (TelefamNotificationManager.hasNotificationPermission(context)) {
+                    onNotificationPermissionResult(true)
+                } else {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } else {
+                onNotificationPermissionResult(
+                    TelefamNotificationManager.hasNotificationPermission(context)
+                )
+            }
+        }
+    }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val screenBg = if (isDark) Color(0xFF060608) else Color(0xFFFFFFFF)
     val barBg = if (isDark) Color(0xFF0A0A0D) else Color(0xFFFBFBFD)
@@ -409,17 +445,24 @@ fun HomeScreen(
                 onOpenReport = onOpenChatReport,
                 onFetchSafetyNumber = onFetchChatSafetyNumber,
                 onConsumeViewOnce = onConsumeViewOnce,
+                onRetryMessage = onRetryChatMessage,
                 onComingSoon = { onShowTransientMessage("Coming Soon") }
             )
         }
 
         // Chats Settings overlay
         if (uiState.showChatsSettings) {
-            BackHandler { onSetShowChatsSettings(false) }
+            BackHandler(enabled = !uiState.isSigningOut) { onSetShowChatsSettings(false) }
             ChatsSettingsScreen(
+                themeMode = uiState.themeMode,
+                isSigningOut = uiState.isSigningOut,
+                notificationPreferences = uiState.notificationPreferences,
+                onUpdateNotificationPreferences = onUpdateNotificationPreferences,
+                onSelectThemeMode = onSelectThemeMode,
                 onBack = { onSetShowChatsSettings(false) },
                 onOpenPinBackup = { onSetShowPinBackupDialog(true) },
                 onOpenLinkedDevices = { onSetShowLinkedDevicesSheet(true) },
+                onLogout = onSignOut,
                 onComingSoon = { onShowTransientMessage("Coming Soon") }
             )
         }

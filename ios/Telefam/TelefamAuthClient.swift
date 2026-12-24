@@ -245,6 +245,7 @@ final class TelefamAuthClient: ObservableObject {
             }
         }
         sessionStore.clearSession()
+        sessionStore.rotateDeviceId()
     }
 
     private func persistSession(_ response: AuthSessionResponse) -> StoredSession {

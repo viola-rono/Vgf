@@ -96,6 +96,9 @@ interface ChatOutboxDao {
     @Query("UPDATE chat_outbox SET attempts = attempts + 1 WHERE clientMessageId = :clientMessageId")
     suspend fun incrementAttempts(clientMessageId: String)
 
+    @Query("SELECT * FROM chat_outbox WHERE clientMessageId = :clientMessageId LIMIT 1")
+    suspend fun getByClientId(clientMessageId: String): ChatOutboxEntity?
+
     @Query("DELETE FROM chat_outbox WHERE ownerUserId = :ownerUserId")
     suspend fun deleteForOwner(ownerUserId: String)
 }

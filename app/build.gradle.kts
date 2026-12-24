@@ -5,6 +5,10 @@ plugins {
   alias(libs.plugins.secrets)
 }
 
+if (file("google-services.json").exists()) {
+  apply(plugin = "com.google.gms.google-services")
+}
+
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
@@ -138,6 +142,7 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.coil.gif)
   implementation(libs.libsignal.android)
+  implementation(libs.firebase.messaging)
   implementation(libs.zxing.core)
   implementation(libs.mlkit.barcode.scanning)
   coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")

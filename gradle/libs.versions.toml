@@ -45,6 +45,7 @@ libsignalAndroid = "0.102.0"
 coilGif = "2.7.0"
 zxingCore = "3.5.3"
 mlkitBarcode = "17.3.0"
+firebaseMessaging = "24.1.2"
 
 
 [libraries]
@@ -104,6 +105,7 @@ libsignal-android = { group = "org.signal", name = "libsignal-android", version.
 coil-gif = { group = "io.coil-kt", name = "coil-gif", version.ref = "coilGif" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 mlkit-barcode-scanning = { group = "com.google.mlkit", name = "barcode-scanning", version.ref = "mlkitBarcode" }
+firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging", version.ref = "firebaseMessaging" }
 
 
 [plugins]

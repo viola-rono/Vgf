@@ -41,9 +41,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -76,8 +81,11 @@ import com.telefam.forrum.data.chat.ChatMessageEntity
 import com.telefam.forrum.data.chat.PinBackupCrypto
 import com.telefam.forrum.data.chat.QrCodeHelper
 import com.telefam.forrum.data.chat.SafetyNumberInfo
+import com.telefam.forrum.data.push.NotificationPreferences
+import com.telefam.forrum.data.push.TelefamNotificationManager
 import com.telefam.forrum.ui.icons.LucideIcons
 import com.telefam.forrum.ui.theme.TelefamRed
+import com.telefam.forrum.ui.theme.ThemeMode
 import kotlinx.coroutines.delay
 import java.security.KeyPair
 import java.util.concurrent.Executors
@@ -526,11 +534,21 @@ private fun QrCameraScanner(onCodeDetected: (String) -> Unit) {
 
 @Composable
 fun ChatsSettingsScreen(
+    themeMode: ThemeMode,
+    notificationPreferences: NotificationPreferences,
+    isSigningOut: Boolean,
+    onSelectThemeMode: (ThemeMode) -> Unit,
+    onUpdateNotificationPreferences: (NotificationPreferences) -> Unit,
     onBack: () -> Unit,
     onOpenPinBackup: () -> Unit,
     onOpenLinkedDevices: () -> Unit,
+    onLogout: () -> Unit,
     onComingSoon: () -> Unit
 ) {
+    val context = LocalContext.current
+    var confirmLogout by remember { mutableStateOf(false) }
+    val hasNotifPerm = remember(context) { TelefamNotificationManager.hasNotificationPermission(context) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -544,21 +562,177 @@ fun ChatsSettingsScreen(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = onBack, enabled = !isSigningOut) {
                 Icon(LucideIcons.ChevronLeft, contentDescription = "Back", tint = MaterialTheme.colorScheme.onBackground)
             }
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Settings", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground
+            )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             item {
+                ThemeSwitcherRow(
+                    selectedMode = themeMode,
+                    onSelectMode = onSelectThemeMode
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
                 SettingsRow(icon = LucideIcons.KeyRound, title = "Backup PIN", badge = null, onClick = onOpenPinBackup)
                 SettingsRow(icon = LucideIcons.QrCode, title = "Linked Devices", badge = null, onClick = onOpenLinkedDevices)
-                SettingsRow(icon = LucideIcons.Bell, title = "Notifications", badge = "Coming Soon", onClick = onComingSoon)
+                NotificationsSettingsSection(
+                    preferences = notificationPreferences,
+                    permissionGranted = hasNotifPerm,
+                    onUpdate = onUpdateNotificationPreferences,
+                    onOpenSystemSettings = {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        runCatching { context.startActivity(intent) }
+                            .onFailure {
+                                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", context.packageName, null)
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                }
+                                runCatching { context.startActivity(fallback) }
+                            }
+                    }
+                )
                 SettingsRow(icon = LucideIcons.Lock, title = "Privacy", badge = "Coming Soon", onClick = onComingSoon)
                 SettingsRow(icon = LucideIcons.FolderOpen, title = "Storage", badge = "Coming Soon", onClick = onComingSoon)
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .clickable(enabled = !isSigningOut) { confirmLogout = true }
+                        .padding(horizontal = 18.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (isSigningOut) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = TelefamRed, strokeWidth = 2.dp)
+                    } else {
+                        Icon(LucideIcons.LogOut, contentDescription = null, tint = TelefamRed, modifier = Modifier.size(22.dp))
+                    }
+                    Text(
+                        text = "Log Out",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = TelefamRed,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f), modifier = Modifier.padding(start = 54.dp))
+            }
+        }
+    }
+
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { if (!isSigningOut) confirmLogout = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            icon = {
+                Icon(LucideIcons.LogOut, contentDescription = null, tint = TelefamRed, modifier = Modifier.size(28.dp))
+            },
+            title = { Text("Log Out", fontWeight = FontWeight.Bold) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmLogout = false
+                        onLogout()
+                    },
+                    enabled = !isSigningOut,
+                    colors = ButtonDefaults.buttonColors(containerColor = TelefamRed)
+                ) {
+                    Text("Log Out", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLogout = false }, enabled = !isSigningOut) {
+                    Text("Cancel", color = MaterialTheme.colorScheme.onSurface)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ThemeSwitcherRow(
+    selectedMode: ThemeMode,
+    onSelectMode: (ThemeMode) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Icon(
+                imageVector = when (selectedMode) {
+                    ThemeMode.LIGHT -> LucideIcons.Sun
+                    ThemeMode.DARK -> LucideIcons.Moon
+                    ThemeMode.SYSTEM -> LucideIcons.Monitor
+                },
+                contentDescription = null,
+                tint = TelefamRed,
+                modifier = Modifier.size(22.dp)
+            )
+            Text(
+                text = "Theme",
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                Triple(ThemeMode.SYSTEM, "System", LucideIcons.Monitor),
+                Triple(ThemeMode.LIGHT, "Light", LucideIcons.Sun),
+                Triple(ThemeMode.DARK, "Dark", LucideIcons.Moon)
+            ).forEach { (mode, label, icon) ->
+                val active = selectedMode == mode
+                Surface(
+                    color = if (active) TelefamRed else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onSelectMode(mode) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
@@ -594,4 +768,114 @@ private fun SettingsRow(
         }
     }
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f), modifier = Modifier.padding(start = 54.dp))
+}
+
+@Composable
+private fun NotificationsSettingsSection(
+    preferences: NotificationPreferences,
+    permissionGranted: Boolean,
+    onUpdate: (NotificationPreferences) -> Unit,
+    onOpenSystemSettings: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(enabled = !permissionGranted, onClick = onOpenSystemSettings)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Icon(
+                imageVector = if (preferences.muted) LucideIcons.BellOff else LucideIcons.Bell,
+                contentDescription = null,
+                tint = TelefamRed,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = "Notifications",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.weight(1f)
+            )
+            if (!permissionGranted) {
+                Text(
+                    text = "Off",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = TelefamRed
+                )
+            }
+        }
+        NotificationToggleRow(
+            icon = if (preferences.muted) LucideIcons.BellOff else LucideIcons.Bell,
+            title = "Mute",
+            checked = preferences.muted,
+            onCheckedChange = { onUpdate(preferences.copy(muted = it)) }
+        )
+        NotificationToggleRow(
+            icon = if (preferences.showPreview) LucideIcons.Eye else LucideIcons.EyeOff,
+            title = "Preview",
+            checked = preferences.showPreview,
+            enabled = !preferences.muted,
+            onCheckedChange = { onUpdate(preferences.copy(showPreview = it)) }
+        )
+        NotificationToggleRow(
+            icon = if (preferences.soundEnabled) LucideIcons.Volume2 else LucideIcons.VolumeX,
+            title = "Sound",
+            checked = preferences.soundEnabled,
+            enabled = !preferences.muted,
+            onCheckedChange = { onUpdate(preferences.copy(soundEnabled = it)) }
+        )
+        NotificationToggleRow(
+            icon = LucideIcons.SmartphoneVibrate,
+            title = "Vibrate",
+            checked = preferences.vibrateEnabled,
+            enabled = !preferences.muted,
+            onCheckedChange = { onUpdate(preferences.copy(vibrateEnabled = it)) }
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f), modifier = Modifier.padding(start = 54.dp))
+    }
+}
+
+@Composable
+private fun NotificationToggleRow(
+    icon: ImageVector,
+    title: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val contentAlpha = if (enabled) 1f else 0.45f
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(start = 34.dp, end = 18.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+            modifier = Modifier.size(19.dp)
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+            color = MaterialTheme.colorScheme.onBackground.copy(alpha = contentAlpha),
+            modifier = Modifier.weight(1f)
+        )
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = TelefamRed
+            )
+        )
+    }
 }

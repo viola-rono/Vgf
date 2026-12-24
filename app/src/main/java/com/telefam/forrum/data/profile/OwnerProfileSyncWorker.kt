@@ -175,12 +175,20 @@ class OwnerProfileSyncWorker(
                         }
                     }
                 }
+                val serverAvatarKey = OwnerProfileLocalStore.avatarObjectKey(cached.avatarUrl)
+                val cachedAvatarKey = localStore.readAvatarObjectKey(userId)
+                val localAvatarMissing = localStore.readEncryptedBlob(userId, OwnerProfileLocalStore.AVATAR_BLOB_KEY) == null
                 if (ProfileSecurityUtil.isSafeSignedHttpsUrl(cached.avatarUrl) &&
-                    localStore.readEncryptedBlob(userId, OwnerProfileLocalStore.AVATAR_BLOB_KEY) == null
+                    (localAvatarMissing || serverAvatarKey == null || serverAvatarKey != cachedAvatarKey)
                 ) {
                     downloadBoundedImage(cached.avatarUrl!!, maxBytes = 1024 * 1024)?.let { bytes ->
-                        localStore.saveEncryptedBlob(userId, OwnerProfileLocalStore.AVATAR_BLOB_KEY, bytes)
+                        if (localStore.saveEncryptedBlob(userId, OwnerProfileLocalStore.AVATAR_BLOB_KEY, bytes)) {
+                            localStore.saveAvatarObjectKey(userId, cached.avatarUrl)
+                        }
                     }
+                } else if (cached.avatarUrl.isNullOrBlank()) {
+                    localStore.deleteEncryptedBlob(userId, OwnerProfileLocalStore.AVATAR_BLOB_KEY)
+                    localStore.saveAvatarObjectKey(userId, null)
                 }
                 localStore.pruneOrphanBackgroundBlobs(userId, cached.backgrounds.map { it.id }.toSet())
             }

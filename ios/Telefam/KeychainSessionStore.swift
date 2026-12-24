@@ -90,6 +90,13 @@ final class KeychainSessionStore {
         SecItemDelete(query as CFDictionary)
     }
 
+    @discardableResult
+    func rotateDeviceId() -> String {
+        let fresh = UUID().uuidString
+        saveData(Data(fresh.utf8), account: deviceIdAccount)
+        return fresh
+    }
+
     private func saveData(_ data: Data, account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

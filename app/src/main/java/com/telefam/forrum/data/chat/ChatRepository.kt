@@ -19,6 +19,30 @@ import java.io.File
 import java.util.Base64
 import java.util.UUID
 
+enum class ChatSendOutcome {
+    SENT,
+    QUEUE_OFFLINE,
+    FAIL_PERMANENT
+}
+
+object ChatSendPolicy {
+    const val MAX_TRANSIENT_ATTEMPTS = 3
+
+    fun classifyHttpStatus(httpCode: Int, attempt: Int): ChatSendOutcome {
+        return when (httpCode) {
+            429, 502, 503, 504 -> {
+                if (attempt < MAX_TRANSIENT_ATTEMPTS) ChatSendOutcome.QUEUE_OFFLINE
+                else ChatSendOutcome.FAIL_PERMANENT
+            }
+            else -> ChatSendOutcome.FAIL_PERMANENT
+        }
+    }
+
+    fun classifyMissingRecipientKeys(attempt: Int): ChatSendOutcome {
+        return if (attempt < 2) ChatSendOutcome.QUEUE_OFFLINE else ChatSendOutcome.FAIL_PERMANENT
+    }
+}
+
 /**
  * Coordinates offline-first E2EE chats:
  * - Real libsignal PQXDH encryption/decryption
@@ -336,77 +360,143 @@ class ChatRepository(
 
         val remaining = flushOutboxBlocking(ownerUserId)
         if (remaining > 0) {
-            ChatOutboxWorker.enqueue(context)
+            ChatOutboxWorker.enqueue(context, ownerUserId)
         }
         db.messageDao().getByClientId(clientMessageId) ?: msgEntity
+    }
+
+    suspend fun retryMessage(ownerUserId: String, clientMessageId: String): ChatMessageEntity? = withContext(Dispatchers.IO) {
+        val msg = db.messageDao().getByClientId(clientMessageId) ?: return@withContext null
+        if (msg.ownerUserId != ownerUserId || !msg.isOutgoing) return@withContext null
+        val conv = db.conversationDao().getById(ownerUserId, msg.conversationId) ?: return@withContext null
+        val payloadJson = JSONObject().apply {
+            put("kind", msg.contentKind)
+            put("text", msg.bodyText)
+            if (!msg.mediaUrl.isNullOrBlank()) put("mediaUrl", msg.mediaUrl)
+            if (msg.durationMs > 0L) put("durationMs", msg.durationMs)
+            if (!msg.replyPreview.isNullOrBlank()) put("replyPreview", msg.replyPreview)
+        }.toString()
+
+        db.messageDao().updateDelivery(
+            clientMessageId = clientMessageId,
+            state = MessageDeliveryState.PENDING_OFFLINE.wireValue,
+            serverId = null,
+            serverTs = null
+        )
+        db.conversationDao().upsert(
+            conv.copy(lastMessageStatus = MessageDeliveryState.PENDING_OFFLINE.wireValue)
+        )
+        db.outboxDao().enqueue(
+            ChatOutboxEntity(
+                clientMessageId = clientMessageId,
+                ownerUserId = ownerUserId,
+                conversationId = conv.conversationId,
+                recipientUserId = conv.peerUserId,
+                contentKind = msg.contentKind,
+                plaintextJson = payloadJson,
+                localMediaPath = msg.localMediaPath,
+                replyToId = msg.replyToId,
+                isViewOnce = msg.isViewOnce,
+                attempts = 0,
+                createdAtEpochMs = System.currentTimeMillis()
+            )
+        )
+        val remaining = flushOutboxBlocking(ownerUserId)
+        if (remaining > 0) {
+            ChatOutboxWorker.enqueue(context, ownerUserId)
+        }
+        db.messageDao().getByClientId(clientMessageId)
     }
 
     suspend fun flushOutboxBlocking(ownerUserId: String): Int = withContext(Dispatchers.IO) {
         val pending = db.outboxDao().listPending(ownerUserId)
         if (pending.isEmpty()) return@withContext 0
-        ensureDeviceKeysUploaded(ownerUserId)
+        runCatching { ensureDeviceKeysUploaded(ownerUserId) }
         val localDeviceId = sessionStore.getOrCreateDeviceId()
-        var failedCount = 0
+        var pendingRetryCount = 0
 
         for (entry in pending) {
-            val sent = runCatching {
+            val outcome = try {
                 val bundleResp = chatApi.fetchPreKeyBundles(entry.recipientUserId)
-                if (!bundleResp.isSuccessful) error("PreKey HTTP ${bundleResp.code()}")
-                val bundles = bundleResp.body()?.devices.orEmpty()
-                if (bundles.isEmpty()) error("Recipient has no registered device")
+                if (!bundleResp.isSuccessful) {
+                    val code = bundleResp.code()
+                    android.util.Log.w("TelefamChatOutbox", "prekey_failed code=$code attempt=${entry.attempts + 1}")
+                    ChatSendPolicy.classifyHttpStatus(code, entry.attempts + 1)
+                } else {
+                    val bundles = bundleResp.body()?.devices.orEmpty()
+                    if (bundles.isEmpty()) {
+                        android.util.Log.w("TelefamChatOutbox", "recipient_no_device_keys attempt=${entry.attempts + 1}")
+                        ChatSendPolicy.classifyMissingRecipientKeys(entry.attempts + 1)
+                    } else {
+                        val plainBytes = entry.plaintextJson.encodeToByteArray()
+                        val envelopes = bundles.map { bundle ->
+                            val (msgType, ctB64) = signal.encryptForBundle(ownerUserId, localDeviceId, bundle, plainBytes)
+                            OutgoingEnvelopeWireDto(
+                                clientMessageId = entry.clientMessageId,
+                                recipientDeviceId = bundle.deviceId,
+                                messageType = msgType,
+                                contentKind = entry.contentKind,
+                                ciphertextB64 = ctB64,
+                                replyToId = entry.replyToId,
+                                isViewOnce = entry.isViewOnce
+                            )
+                        }
 
-                val plainBytes = entry.plaintextJson.encodeToByteArray()
-                val envelopes = bundles.map { bundle ->
-                    val (msgType, ctB64) = signal.encryptForBundle(ownerUserId, localDeviceId, bundle, plainBytes)
-                    OutgoingEnvelopeWireDto(
-                        clientMessageId = entry.clientMessageId,
-                        recipientDeviceId = bundle.deviceId,
-                        messageType = msgType,
-                        contentKind = entry.contentKind,
-                        ciphertextB64 = ctB64,
-                        replyToId = entry.replyToId,
-                        isViewOnce = entry.isViewOnce
-                    )
+                        val sendResp = chatApi.sendMessages(
+                            SendMessagesWireRequest(
+                                recipientUserId = entry.recipientUserId,
+                                envelopes = envelopes
+                            )
+                        )
+                        if (sendResp.isSuccessful) {
+                            val first = sendResp.body()?.stored?.firstOrNull()
+                            db.messageDao().updateDelivery(
+                                clientMessageId = entry.clientMessageId,
+                                state = MessageDeliveryState.SENT.wireValue,
+                                serverId = first?.id,
+                                serverTs = first?.serverTsEpochMs
+                            )
+                            db.conversationDao().getById(ownerUserId, entry.conversationId)?.let { conv ->
+                                db.conversationDao().upsert(conv.copy(lastMessageStatus = MessageDeliveryState.SENT.wireValue))
+                            }
+                            db.outboxDao().remove(entry.clientMessageId)
+                            ChatSendOutcome.SENT
+                        } else {
+                            val code = sendResp.code()
+                            android.util.Log.w("TelefamChatOutbox", "send_failed code=$code attempt=${entry.attempts + 1}")
+                            ChatSendPolicy.classifyHttpStatus(code, entry.attempts + 1)
+                        }
+                    }
                 }
+            } catch (io: java.io.IOException) {
+                android.util.Log.w("TelefamChatOutbox", "network_queued type=${io::class.simpleName}")
+                ChatSendOutcome.QUEUE_OFFLINE
+            } catch (t: Throwable) {
+                android.util.Log.w("TelefamChatOutbox", "send_exception type=${t::class.simpleName} attempt=${entry.attempts + 1}")
+                ChatSendOutcome.FAIL_PERMANENT
+            }
 
-                val sendResp = chatApi.sendMessages(
-                    SendMessagesWireRequest(
-                        recipientUserId = entry.recipientUserId,
-                        envelopes = envelopes
-                    )
-                )
-                if (sendResp.code() == 403) {
-                    // Blocked by recipient — stop retrying
+            when (outcome) {
+                ChatSendOutcome.SENT -> Unit
+                ChatSendOutcome.QUEUE_OFFLINE -> {
+                    db.outboxDao().incrementAttempts(entry.clientMessageId)
+                    pendingRetryCount++
+                }
+                ChatSendOutcome.FAIL_PERMANENT -> {
                     db.messageDao().updateDelivery(
-                        entry.clientMessageId,
-                        MessageDeliveryState.FAILED.wireValue,
-                        null,
-                        null
+                        clientMessageId = entry.clientMessageId,
+                        state = MessageDeliveryState.FAILED.wireValue,
+                        serverId = null,
+                        serverTs = null
                     )
+                    db.conversationDao().getById(ownerUserId, entry.conversationId)?.let { conv ->
+                        db.conversationDao().upsert(conv.copy(lastMessageStatus = MessageDeliveryState.FAILED.wireValue))
+                    }
                     db.outboxDao().remove(entry.clientMessageId)
-                    return@runCatching true
                 }
-                if (!sendResp.isSuccessful) error("Send HTTP ${sendResp.code()}")
-                val first = sendResp.body()?.stored?.firstOrNull()
-                db.messageDao().updateDelivery(
-                    clientMessageId = entry.clientMessageId,
-                    state = MessageDeliveryState.SENT.wireValue,
-                    serverId = first?.id,
-                    serverTs = first?.serverTsEpochMs
-                )
-                db.conversationDao().getById(ownerUserId, entry.conversationId)?.let { conv ->
-                    db.conversationDao().upsert(conv.copy(lastMessageStatus = MessageDeliveryState.SENT.wireValue))
-                }
-                db.outboxDao().remove(entry.clientMessageId)
-                true
-            }.getOrDefault(false)
-
-            if (!sent) {
-                db.outboxDao().incrementAttempts(entry.clientMessageId)
-                failedCount++
             }
         }
-        failedCount
+        pendingRetryCount
     }
 
     suspend fun toggleMuted(ownerUserId: String, conversationId: String, muted: Boolean) = withContext(Dispatchers.IO) {
@@ -590,14 +680,49 @@ class ChatRepository(
     }
 
     suspend fun wipeAccountData(ownerUserId: String) = withContext(Dispatchers.IO) {
+        ChatOutboxWorker.cancel(context)
         wsClient.stop()
         voiceController.stopPlayback()
         voiceController.stopRecording(discard = true)
+        voiceController.shredOwnerVoiceNotes(ownerUserId)
+        _typingPeerIds.value = emptySet()
         db.conversationDao().deleteForOwner(ownerUserId)
         db.messageDao().deleteForOwner(ownerUserId)
         db.outboxDao().deleteForOwner(ownerUserId)
         signal.wipeAccountKeys(ownerUserId)
         keysRegisteredForUserId = null
+    }
+
+    suspend fun processIncomingEnvelopeFromPush(
+        ownerId: String,
+        conversationId: String,
+        serverId: String,
+        clientMessageId: String,
+        senderId: String,
+        senderDeviceId: String,
+        messageType: Int,
+        contentKind: String,
+        ciphertextB64: String,
+        replyToId: String?,
+        isViewOnce: Boolean,
+        serverTsEpochMs: Long
+    ): ChatMessageEntity? = withContext(Dispatchers.IO) {
+        handleIncomingEnvelope(
+            ownerId = ownerId,
+            conversationId = conversationId,
+            serverId = serverId,
+            clientMessageId = clientMessageId,
+            senderId = senderId,
+            senderDeviceId = senderDeviceId,
+            messageType = messageType,
+            contentKind = contentKind,
+            ciphertextB64 = ciphertextB64,
+            replyToId = replyToId,
+            isViewOnce = isViewOnce,
+            viewOnceConsumed = false,
+            expiresAtEpochMs = null,
+            serverTsEpochMs = serverTsEpochMs
+        )
     }
 
     private suspend fun handleIncomingEnvelope(
@@ -615,8 +740,8 @@ class ChatRepository(
         viewOnceConsumed: Boolean,
         expiresAtEpochMs: Long?,
         serverTsEpochMs: Long
-    ) {
-        if (db.messageDao().getByClientId(clientMessageId) != null) return
+    ): ChatMessageEntity? {
+        db.messageDao().getByClientId(clientMessageId)?.let { return it }
         if (viewOnceConsumed) {
             db.messageDao().upsert(
                 ChatMessageEntity(
@@ -640,7 +765,7 @@ class ChatRepository(
                     timestampEpochMs = serverTsEpochMs
                 )
             )
-            return
+            return null
         }
 
         val localDeviceId = sessionStore.getOrCreateDeviceId()
@@ -663,7 +788,7 @@ class ChatRepository(
 
         val localVoicePath = decrypted.voiceB64?.let { b64 ->
             runCatching {
-                val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
+                val dir = VoiceAudioController.voiceDirFor(context, ownerId)
                 val f = File(dir, "in_${clientMessageId}.m4a")
                 f.writeBytes(Base64.getDecoder().decode(b64))
                 f.absolutePath
@@ -714,5 +839,6 @@ class ChatRepository(
                 )
             )
         }
+        return msg
     }
 }

@@ -4,11 +4,13 @@ import com.telefam.forrum.backend.ApiErrorResponse
 import com.telefam.forrum.backend.auth.AuthDatabase
 import com.telefam.forrum.backend.auth.RateLimitDecision
 import com.telefam.forrum.backend.contacts.AvatarUrlSigner
+import com.telefam.forrum.backend.push.PushDispatchService
 import com.telefam.forrum.backend.security.CryptoService
 import com.telefam.forrum.backend.security.JwtService
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
@@ -30,9 +32,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
+
+private val chatLogger = LoggerFactory.getLogger("TelefamChatRoutes")
 
 @Serializable
 data class SignedPreKeyWireDto(val keyId: Int, val publicKey: String, val signature: String)
@@ -192,7 +197,8 @@ fun Routing.installChatRoutes(
     jwtService: JwtService,
     crypto: CryptoService,
     publicBaseUrl: String,
-    avatarUrlSigner: AvatarUrlSigner
+    avatarUrlSigner: AvatarUrlSigner,
+    pushDispatcher: PushDispatchService? = null
 ) {
     suspend fun authAndDevice(call: ApplicationCall): Pair<UUID, String>? {
         val header = call.request.header(HttpHeaders.Authorization)?.trim().orEmpty()
@@ -275,6 +281,9 @@ fun Routing.installChatRoutes(
                     oneTimePreKey = b.oneTimePreKey?.let { OneTimePreKeyWireDto(it.keyId, it.publicKey) }
                 )
             }
+            if (bundles.isEmpty()) {
+                chatLogger.warn("request_id={} event=chat_prekeys_empty actor={} target={}", call.callId.orEmpty(), userId, targetId)
+            }
             call.respond(HttpStatusCode.OK, PreKeyBundleListResponse(bundles))
         }
     }
@@ -329,10 +338,15 @@ fun Routing.installChatRoutes(
             if (!rateLimit(call, "CHAT_SEND_USER", userId.toString(), 60L, 120)) return@post
             val body = call.receive<SendMessagesRequest>()
             val recipientId = runCatching { UUID.fromString(body.recipientUserId) }.getOrNull() ?: run {
+                chatLogger.warn("request_id={} event=chat_send_invalid_recipient actor={}", call.callId.orEmpty(), userId)
                 call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_USER", "Invalid recipient."))
                 return@post
             }
             if (body.envelopes.isEmpty() || body.envelopes.any { it.ciphertextB64.isBlank() || it.ciphertextB64.length > 2_000_000 }) {
+                chatLogger.warn(
+                    "request_id={} event=chat_send_invalid_payload actor={} recipient={} count={}",
+                    call.callId.orEmpty(), userId, recipientId, body.envelopes.size
+                )
                 call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_PAYLOAD", "Invalid message envelope."))
                 return@post
             }
@@ -353,8 +367,14 @@ fun Routing.installChatRoutes(
                 }
             )
             when (result) {
-                SendMessageResult.Blocked -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse("USER_BLOCKED", "Message blocked."))
-                SendMessageResult.InvalidRecipient -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Recipient unavailable."))
+                SendMessageResult.Blocked -> {
+                    chatLogger.info("request_id={} event=chat_send_blocked actor={} recipient={}", call.callId.orEmpty(), userId, recipientId)
+                    call.respond(HttpStatusCode.Forbidden, ApiErrorResponse("USER_BLOCKED", "Message blocked."))
+                }
+                SendMessageResult.InvalidRecipient -> {
+                    chatLogger.warn("request_id={} event=chat_send_recipient_unavailable actor={} recipient={}", call.callId.orEmpty(), userId, recipientId)
+                    call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Recipient unavailable."))
+                }
                 is SendMessageResult.Stored -> {
                     val wireList = result.messages.map { it.toWireDto() }
                     for (env in wireList) {
@@ -373,6 +393,7 @@ fun Routing.installChatRoutes(
                             put("serverTsEpochMs", env.serverTsEpochMs)
                         }.toString()
                         chatHub.sendToDevice(recipientId, env.recipientDeviceId, push)
+                        pushDispatcher?.dispatchChatEnvelopeAsync(env)
                     }
                     call.respond(HttpStatusCode.OK, SendMessagesResponse(result.conversationId.toString(), wireList))
                 }
@@ -408,6 +429,20 @@ fun Routing.installChatRoutes(
             val body = call.receive<UpdateConversationSettingsRequest>()
             val ok = chatDb.updateConversationSettings(userId, convId, body.isMuted, body.disappearingTtlSec)
             if (ok) call.respond(HttpStatusCode.NoContent) else call.respond(HttpStatusCode.NotFound)
+        }
+
+        get("/messages/{messageId}") {
+            val (userId, deviceId) = authAndDevice(call) ?: return@get
+            if (!rateLimit(call, "CHAT_ENVELOPE_USER", userId.toString(), 60L, 120)) return@get
+            val msgId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull() ?: run {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_MESSAGE", "Invalid message."))
+                return@get
+            }
+            val env = chatDb.getMessageEnvelope(userId, deviceId, msgId) ?: run {
+                call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Message unavailable."))
+                return@get
+            }
+            call.respond(HttpStatusCode.OK, env.toWireDto())
         }
 
         post("/messages/{messageId}/view-once-consumed") {

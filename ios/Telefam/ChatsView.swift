@@ -4,6 +4,7 @@ import CoreImage.CIFilterBuiltins
 struct ChatsView: View {
     @ObservedObject var store: ChatsStore
     let onOpenConversation: (ChatConversationItem) -> Void
+    let onSignOut: () -> Void
 
     @State private var searchOpen = false
     @State private var searchQuery = ""
@@ -139,7 +140,7 @@ struct ChatsView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text(convo.effectiveDisplayName)
-                                        .font(.inter(15, weight: .semibold))
+                                        .font(.inter(16, weight: .bold))
                                         .foregroundColor(.primary)
                                         .lineLimit(1)
                                     Spacer()
@@ -198,7 +199,7 @@ struct ChatsView: View {
             }
         }
         .sheet(isPresented: $showSettings) {
-            ChatsSettingsSheet(store: store)
+            ChatsSettingsSheet(store: store, onSignOut: onSignOut)
         }
     }
 
@@ -253,48 +254,139 @@ private struct FilterPill: View {
 
 struct ChatsSettingsSheet: View {
     @ObservedObject var store: ChatsStore
+    @ObservedObject private var pushManager = TelefamPushManager.shared
+    let onSignOut: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("telefam_theme_mode") private var themeRaw: String = TelefamThemeMode.system.rawValue
     @State private var showPinSheet = false
     @State private var showQrSheet = false
+    @State private var showLogoutConfirm = false
+    @State private var isSigningOut = false
     @State private var pinInput = ""
 
     var body: some View {
         NavigationStack {
             List {
-                Button { showPinSheet = true } label: {
+                Section("Theme") {
+                    Picker("Theme", selection: $themeRaw) {
+                        ForEach(TelefamThemeMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section {
+                    Button { showPinSheet = true } label: {
+                        HStack {
+                            Label("PIN Backup & Recovery", systemImage: "key.fill")
+                            Spacer()
+                            Text(store.hasPinBackup ? "On" : "Off").foregroundColor(.secondary)
+                        }
+                    }
+                    Button { showQrSheet = true } label: {
+                        HStack {
+                            Label("Linked Devices", systemImage: "qrcode")
+                            Spacer()
+                            Text("QR").foregroundColor(.secondary)
+                        }
+                    }
                     HStack {
-                        Label("PIN Backup & Recovery", systemImage: "key.fill")
+                        Label("Privacy & Security", systemImage: "lock")
                         Spacer()
-                        Text(store.hasPinBackup ? "On" : "Off").foregroundColor(.secondary)
+                        Text("Soon").foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Label("Storage & Data", systemImage: "folder")
+                        Spacer()
+                        Text("Soon").foregroundColor(.secondary)
                     }
                 }
-                Button { showQrSheet = true } label: {
-                    HStack {
-                        Label("Linked Devices", systemImage: "qrcode")
-                        Spacer()
-                        Text("QR").foregroundColor(.secondary)
+
+                Section("Notifications") {
+                    if !pushManager.permissionGranted {
+                        Button {
+                            pushManager.openSystemNotificationSettings()
+                        } label: {
+                            HStack {
+                                Label("Enable Notifications", systemImage: "bell.badge")
+                                    .foregroundColor(.telefamRed)
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
                     }
+
+                    Toggle(isOn: Binding(
+                        get: { pushManager.preferences.muted },
+                        set: { val in
+                            var next = pushManager.preferences
+                            next.muted = val
+                            pushManager.updatePreferences(next)
+                        }
+                    )) {
+                        Label("Mute", systemImage: pushManager.preferences.muted ? "bell.slash" : "bell")
+                    }
+                    .tint(.telefamRed)
+
+                    Toggle(isOn: Binding(
+                        get: { pushManager.preferences.showPreview },
+                        set: { val in
+                            var next = pushManager.preferences
+                            next.showPreview = val
+                            pushManager.updatePreferences(next)
+                        }
+                    )) {
+                        Label("Preview", systemImage: pushManager.preferences.showPreview ? "eye" : "eye.slash")
+                    }
+                    .tint(.telefamRed)
+
+                    Toggle(isOn: Binding(
+                        get: { pushManager.preferences.soundEnabled },
+                        set: { val in
+                            var next = pushManager.preferences
+                            next.soundEnabled = val
+                            pushManager.updatePreferences(next)
+                        }
+                    )) {
+                        Label("Sound", systemImage: pushManager.preferences.soundEnabled ? "speaker.wave.2" : "speaker.slash")
+                    }
+                    .tint(.telefamRed)
+
+                    Toggle(isOn: Binding(
+                        get: { pushManager.preferences.vibrateEnabled },
+                        set: { val in
+                            var next = pushManager.preferences
+                            next.vibrateEnabled = val
+                            pushManager.updatePreferences(next)
+                        }
+                    )) {
+                        Label("Vibrate", systemImage: "iphone.radiowaves.left.and.right")
+                    }
+                    .tint(.telefamRed)
                 }
-                HStack {
-                    Label("Privacy & Security", systemImage: "lock")
-                    Spacer()
-                    Text("Soon").foregroundColor(.secondary)
-                }
-                HStack {
-                    Label("Notifications", systemImage: "bell")
-                    Spacer()
-                    Text("Soon").foregroundColor(.secondary)
-                }
-                HStack {
-                    Label("Storage & Data", systemImage: "folder")
-                    Spacer()
-                    Text("Soon").foregroundColor(.secondary)
+
+                Section {
+                    Button(role: .destructive) {
+                        showLogoutConfirm = true
+                    } label: {
+                        HStack {
+                            Label("Log Out", systemImage: "rectangle.portrait.and.arrow.right")
+                                .foregroundColor(.telefamRed)
+                            Spacer()
+                            if isSigningOut { ProgressView() }
+                        }
+                    }
+                    .disabled(isSigningOut)
                 }
             }
             .navigationTitle("Chat Settings")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
+                        .disabled(isSigningOut)
                 }
             }
             .alert("Create backup PIN", isPresented: $showPinSheet) {
@@ -306,6 +398,15 @@ struct ChatsSettingsSheet: View {
                     pinInput = ""
                 }
                 Button("Cancel", role: .cancel) { pinInput = "" }
+            }
+            .alert("Log Out", isPresented: $showLogoutConfirm) {
+                Button("Log Out", role: .destructive) {
+                    guard !isSigningOut else { return }
+                    isSigningOut = true
+                    dismiss()
+                    onSignOut()
+                }
+                Button("Cancel", role: .cancel) {}
             }
             .sheet(isPresented: $showQrSheet) {
                 LinkedDeviceQrPreview()

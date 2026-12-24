@@ -30,6 +30,10 @@ import com.telefam.forrum.data.country.CountryInfo
 import com.telefam.forrum.data.network.NetworkMonitor
 import com.telefam.forrum.data.network.TelefamApiClient
 import com.telefam.forrum.data.preferences.AppPreferences
+import com.telefam.forrum.data.push.NotificationPreferences
+import com.telefam.forrum.data.push.NotificationPreferencesWireDto
+import com.telefam.forrum.data.push.PushTokenRegistrar
+import com.telefam.forrum.data.push.TelefamNotificationManager
 import com.telefam.forrum.data.security.SecureSessionStore
 import com.telefam.forrum.data.security.StoredSession
 import android.graphics.Bitmap
@@ -196,7 +200,10 @@ data class TelefamUiState(
     val showPinRestorePrompt: Boolean = false,
     val showLinkedDevicesSheet: Boolean = false,
     val isPinBusy: Boolean = false,
-    val pinError: String? = null
+    val pinError: String? = null,
+    // Push notifications state
+    val notificationPreferences: NotificationPreferences = NotificationPreferences(),
+    val shouldPromptNotificationPermission: Boolean = false
 ) {
     val isAuthBusy: Boolean
         get() = isSendingOtp || isGoogleLoading || isVerifyingOtp
@@ -677,6 +684,22 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
+            viewModelScope.launch {
+                preferences.getNotificationPreferences(ownerId).collect { prefs ->
+                    _uiState.update { it.copy(notificationPreferences = prefs) }
+                }
+            }
+            viewModelScope.launch {
+                TelefamNotificationManager.pendingDeepLink.collect { target ->
+                    if (target != null && target.ownerUserId == ownerId) {
+                        TelefamNotificationManager.consumeDeepLink()
+                        openConversationFromDeepLink(ownerId, target.conversationId)
+                    }
+                }
+            }
+            viewModelScope.launch {
+                syncNotificationPreferencesAndToken(ownerId)
+            }
         }
         if (typingObserveJob == null) {
             typingObserveJob = viewModelScope.launch {
@@ -686,6 +709,94 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         chatRepository.wsClient.start()
+    }
+
+    private suspend fun syncNotificationPreferencesAndToken(ownerId: String) {
+        val alreadyPrompted = preferences.hasPromptedNotificationPermission(ownerId).first()
+        val hasPerm = TelefamNotificationManager.hasNotificationPermission(getApplication())
+        if (!hasPerm && !alreadyPrompted) {
+            _uiState.update { it.copy(shouldPromptNotificationPermission = true) }
+        }
+        if (hasPerm) {
+            PushTokenRegistrar.registerCurrentTokenIfAvailable(getApplication())
+        }
+        runCatching {
+            val resp = apiClient.pushApi.getPreferences()
+            if (resp.isSuccessful) {
+                resp.body()?.let { dto ->
+                    preferences.saveNotificationPreferences(
+                        ownerId,
+                        NotificationPreferences(
+                            muted = dto.muted,
+                            showPreview = dto.showPreview,
+                            soundEnabled = dto.soundEnabled,
+                            vibrateEnabled = dto.vibrateEnabled
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun onNotificationPermissionResult(granted: Boolean) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        _uiState.update { it.copy(shouldPromptNotificationPermission = false) }
+        viewModelScope.launch {
+            preferences.markNotificationPermissionPrompted(ownerId)
+            if (granted) {
+                TelefamNotificationManager.ensureChannels(getApplication())
+                PushTokenRegistrar.registerCurrentTokenIfAvailable(getApplication())
+            }
+        }
+    }
+
+    fun updateNotificationPreferences(updated: NotificationPreferences) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val previous = _uiState.value.notificationPreferences
+        _uiState.update { it.copy(notificationPreferences = updated) }
+        viewModelScope.launch {
+            preferences.saveNotificationPreferences(ownerId, updated)
+            TelefamNotificationManager.ensureChannels(getApplication())
+            val ok = runCatching {
+                apiClient.pushApi.updatePreferences(
+                    NotificationPreferencesWireDto(
+                        muted = updated.muted,
+                        showPreview = updated.showPreview,
+                        soundEnabled = updated.soundEnabled,
+                        vibrateEnabled = updated.vibrateEnabled
+                    )
+                ).isSuccessful
+            }.getOrDefault(false)
+            if (!ok) {
+                // Keep local state if offline, otherwise notify minimally only on explicit server error.
+                if (!_uiState.value.isOnline) {
+                    showTransientMessage("Saved locally")
+                } else {
+                    preferences.saveNotificationPreferences(ownerId, previous)
+                    _uiState.update { it.copy(notificationPreferences = previous) }
+                    showTransientMessage("Update failed")
+                }
+            }
+        }
+    }
+
+    private fun openConversationFromDeepLink(ownerId: String, conversationId: String) {
+        viewModelScope.launch {
+            val dbConv = chatDatabase.conversationDao().getById(ownerId, conversationId)
+            val conv = dbConv ?: run {
+                chatRepository.refreshConversations(ownerId)
+                chatDatabase.conversationDao().getById(ownerId, conversationId)
+            } ?: return@launch
+            _uiState.update {
+                it.copy(
+                    selectedTab = MainTab.CHATS,
+                    headerDestination = null,
+                    profileStack = emptyList(),
+                    showChatsSettings = false
+                )
+            }
+            openConversation(conv)
+        }
     }
 
     fun refreshChats(isPullToRefresh: Boolean = true) {
@@ -706,6 +817,8 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     fun openConversation(conv: ChatConversationEntity) {
         val ownerId = sessionStore.currentSession()?.userId ?: return
         activeMessagesJob?.cancel()
+        TelefamNotificationManager.activeConversationId = conv.conversationId
+        TelefamNotificationManager.cancelConversation(getApplication(), conv.conversationId)
         _uiState.update { it.copy(activeConversationId = conv.conversationId, activeChatMessages = emptyList()) }
         activeMessagesJob = viewModelScope.launch {
             chatRepository.observeMessages(ownerId, conv.conversationId).collect { msgs ->
@@ -741,6 +854,7 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     fun closeChatRoom() {
         activeMessagesJob?.cancel()
         activeMessagesJob = null
+        TelefamNotificationManager.activeConversationId = null
         _uiState.update { it.copy(activeConversationId = null, activeChatMessages = emptyList()) }
     }
 
@@ -757,6 +871,13 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                 replyToId = replyTo?.clientMessageId,
                 replyPreview = replyTo?.bodyText?.takeIf { it.isNotBlank() } ?: replyTo?.contentKind?.uppercase()
             )
+        }
+    }
+
+    fun retryChatMessage(message: ChatMessageEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.retryMessage(ownerId, message.clientMessageId)
         }
     }
 
@@ -1909,21 +2030,30 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
             ContactsSyncWorker.cancel(getApplication())
             OwnerProfileSyncWorker.cancelAll(getApplication())
             SocialSafetySyncWorker.cancel(getApplication())
-            if (previousUserId != null) {
-                contactsLocalStore.clearForUser(previousUserId)
-                ownerProfileLocalStore.clearUser(previousUserId)
-                userProfileLocalStore.clearUser(previousUserId)
-                chatRepository.wipeAccountData(previousUserId)
-            }
+            com.telefam.forrum.data.chat.ChatOutboxWorker.cancel(getApplication())
             chatsObserveJob?.cancel(); chatsObserveJob = null
             activeMessagesJob?.cancel(); activeMessagesJob = null
             typingObserveJob?.cancel(); typingObserveJob = null
-            repository.logout()
             countdownJob?.cancel()
             contactsSearchJob?.cancel()
             contactsFetchJob?.cancel()
             visitedProfileJob?.cancel()
             socialListJob?.cancel()
+            if (previousUserId != null) {
+                PushTokenRegistrar.revokeCurrentToken(getApplication())
+                TelefamNotificationManager.cancelAllForLogout(getApplication())
+                preferences.clearNotificationPreferences(previousUserId)
+                contactsLocalStore.clearForUser(previousUserId)
+                ownerProfileLocalStore.clearUser(previousUserId)
+                userProfileLocalStore.clearUser(previousUserId)
+                chatRepository.wipeAccountData(previousUserId)
+            } else {
+                TelefamNotificationManager.cancelAllForLogout(getApplication())
+            }
+            // Revoke server refresh token under old deviceId, then rotate opaque deviceId
+            // so the next account (or re-login) registers a fresh E2EE PQXDH bundle.
+            repository.logout()
+            sessionStore.rotateDeviceId()
             _uiState.update {
                 it.copy(
                     isSigningOut = false,
@@ -1957,6 +2087,22 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                     profileAvatarBitmap = null,
                     ownerProfileError = null,
                     isEditingExistingProfile = false,
+                    conversations = emptyList(),
+                    activeConversationId = null,
+                    activeChatMessages = emptyList(),
+                    typingPeerIds = emptySet(),
+                    totalChatUnread = 0,
+                    chatsTabBadgeCleared = false,
+                    isChatsLoading = false,
+                    isChatsRefreshing = false,
+                    showChatsSettings = false,
+                    showPinBackupDialog = false,
+                    showPinRestorePrompt = false,
+                    showLinkedDevicesSheet = false,
+                    isPinBusy = false,
+                    pinError = null,
+                    notificationPreferences = NotificationPreferences(),
+                    shouldPromptNotificationPermission = false,
                     destination = TelefamDestination.PhoneAuth
                 )
             }

@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.telefam.forrum.data.push.NotificationPreferences
 import com.telefam.forrum.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -16,8 +17,8 @@ private val Context.telefamPrefsDataStore: DataStore<Preferences> by preferences
 )
 
 /**
- * Stores strictly non-sensitive UI preferences (onboarding completion & theme selection).
- * Sensitive tokens are stored exclusively in SecureSessionStore.
+ * Stores strictly non-sensitive UI preferences (onboarding completion, theme selection,
+ * and account-scoped notification preferences). Sensitive tokens stay in SecureSessionStore.
  */
 class AppPreferences(private val context: Context) {
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_done")
@@ -36,6 +37,46 @@ class AppPreferences(private val context: Context) {
                 else -> ThemeMode.SYSTEM
             }
         }
+
+    fun getNotificationPreferences(userId: String): Flow<NotificationPreferences> =
+        context.applicationContext.telefamPrefsDataStore.data.map { prefs ->
+            NotificationPreferences(
+                muted = prefs[booleanPreferencesKey("notif_muted_$userId")] ?: false,
+                showPreview = prefs[booleanPreferencesKey("notif_preview_$userId")] ?: true,
+                soundEnabled = prefs[booleanPreferencesKey("notif_sound_$userId")] ?: true,
+                vibrateEnabled = prefs[booleanPreferencesKey("notif_vibrate_$userId")] ?: true
+            )
+        }
+
+    suspend fun saveNotificationPreferences(userId: String, value: NotificationPreferences) {
+        context.applicationContext.telefamPrefsDataStore.edit { prefs ->
+            prefs[booleanPreferencesKey("notif_muted_$userId")] = value.muted
+            prefs[booleanPreferencesKey("notif_preview_$userId")] = value.showPreview
+            prefs[booleanPreferencesKey("notif_sound_$userId")] = value.soundEnabled
+            prefs[booleanPreferencesKey("notif_vibrate_$userId")] = value.vibrateEnabled
+        }
+    }
+
+    suspend fun clearNotificationPreferences(userId: String) {
+        context.applicationContext.telefamPrefsDataStore.edit { prefs ->
+            prefs.remove(booleanPreferencesKey("notif_muted_$userId"))
+            prefs.remove(booleanPreferencesKey("notif_preview_$userId"))
+            prefs.remove(booleanPreferencesKey("notif_sound_$userId"))
+            prefs.remove(booleanPreferencesKey("notif_vibrate_$userId"))
+            prefs.remove(booleanPreferencesKey("notif_prompted_$userId"))
+        }
+    }
+
+    fun hasPromptedNotificationPermission(userId: String): Flow<Boolean> =
+        context.applicationContext.telefamPrefsDataStore.data.map { prefs ->
+            prefs[booleanPreferencesKey("notif_prompted_$userId")] ?: false
+        }
+
+    suspend fun markNotificationPermissionPrompted(userId: String) {
+        context.applicationContext.telefamPrefsDataStore.edit { prefs ->
+            prefs[booleanPreferencesKey("notif_prompted_$userId")] = true
+        }
+    }
 
     suspend fun setOnboardingCompleted(completed: Boolean) {
         context.applicationContext.telefamPrefsDataStore.edit { prefs ->

@@ -18,9 +18,9 @@ class VoiceAudioController(private val context: Context) {
     private var player: MediaPlayer? = null
     private var activeMessageId: String? = null
 
-    fun startRecording(): Result<File> = runCatching {
+    fun startRecording(ownerUserId: String): Result<File> = runCatching {
         stopRecording(discard = true)
-        val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
+        val dir = voiceDirFor(context, ownerUserId)
         val file = File(dir, "vn_${UUID.randomUUID()}.m4a")
         val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(context)
@@ -118,6 +118,25 @@ class VoiceAudioController(private val context: Context) {
                 val len = f.length().coerceAtMost(2 * 1024 * 1024L).toInt()
                 if (len > 0) f.writeBytes(ByteArray(len))
                 f.delete()
+            }
+        }
+    }
+
+    fun shredOwnerVoiceNotes(ownerUserId: String) {
+        runCatching {
+            val dir = voiceDirFor(context, ownerUserId, createIfMissing = false)
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { shredFile(it.absolutePath) }
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    companion object {
+        fun voiceDirFor(context: Context, ownerUserId: String, createIfMissing: Boolean = true): File {
+            val safeOwner = ownerUserId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "default" }
+            return File(File(context.filesDir, "voice_notes"), safeOwner).apply {
+                if (createIfMissing) mkdirs()
             }
         }
     }

@@ -22,7 +22,13 @@ data class ServerConfig(
     val avatarStorageDir: String,
     val publicBaseUrl: String,
     val avatarSigningKey: ByteArray,
-    val avatarUrlTtlSeconds: Long
+    val avatarUrlTtlSeconds: Long,
+    val fcmServiceAccountJson: String,
+    val apnsKeyP8: String,
+    val apnsKeyId: String,
+    val apnsTeamId: String,
+    val apnsBundleId: String,
+    val apnsUseSandbox: Boolean
 ) {
     companion object {
         fun fromEnv(env: Map<String, String> = System.getenv()): ServerConfig {
@@ -78,7 +84,13 @@ data class ServerConfig(
                 avatarStorageDir = env["AVATAR_STORAGE_DIR"]?.trim().orEmpty().ifEmpty { "/var/lib/telefam/avatars" },
                 publicBaseUrl = env["PUBLIC_BASE_URL"]?.trim()?.trimEnd('/').orEmpty().ifEmpty { "https://api.telefam.app" },
                 avatarSigningKey = avatarSigningKey,
-                avatarUrlTtlSeconds = avatarTtl
+                avatarUrlTtlSeconds = avatarTtl,
+                fcmServiceAccountJson = env["FCM_SERVICE_ACCOUNT_JSON"]?.trim().orEmpty(),
+                apnsKeyP8 = env["APNS_KEY_P8"]?.trim().orEmpty(),
+                apnsKeyId = env["APNS_KEY_ID"]?.trim().orEmpty(),
+                apnsTeamId = env["APNS_TEAM_ID"]?.trim().orEmpty(),
+                apnsBundleId = env["APNS_BUNDLE_ID"]?.trim().orEmpty().ifEmpty { "com.telefam.forrum.app" },
+                apnsUseSandbox = env["APNS_USE_SANDBOX"]?.equals("true", ignoreCase = true) == true
             )
         }
     }

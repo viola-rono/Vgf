@@ -1427,6 +1427,58 @@ object LucideIcons {
         }
     }
 
+    val Volume2: ImageVector by lazy {
+        lucideIcon("Volume2") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(11f, 5f); lineTo(6f, 9f); lineTo(2f, 9f); lineTo(2f, 15f); lineTo(6f, 15f); lineTo(11f, 19f); close()
+                moveTo(15.54f, 8.46f); curveTo(17.49f, 10.41f, 17.49f, 13.59f, 15.54f, 15.54f)
+                moveTo(19.07f, 4.93f); curveTo(22.98f, 8.84f, 22.98f, 15.16f, 19.07f, 19.07f)
+            }
+        }
+    }
+
+    val VolumeX: ImageVector by lazy {
+        lucideIcon("VolumeX") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(11f, 5f); lineTo(6f, 9f); lineTo(2f, 9f); lineTo(2f, 15f); lineTo(6f, 15f); lineTo(11f, 19f); close()
+                moveTo(22f, 9f); lineTo(16f, 15f)
+                moveTo(16f, 9f); lineTo(22f, 15f)
+            }
+        }
+    }
+
+    val SmartphoneVibrate: ImageVector by lazy {
+        lucideIcon("SmartphoneVibrate") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(8f, 5f); lineTo(16f, 5f); arcTo(2f, 2f, 0f, false, true, 18f, 7f); lineTo(18f, 17f)
+                arcTo(2f, 2f, 0f, false, true, 16f, 19f); lineTo(8f, 19f); arcTo(2f, 2f, 0f, false, true, 6f, 17f); lineTo(6f, 7f); arcTo(2f, 2f, 0f, false, true, 8f, 5f); close()
+                moveTo(2f, 8f); lineTo(3f, 10f); lineTo(2f, 12f); lineTo(3f, 14f); lineTo(2f, 16f)
+                moveTo(22f, 8f); lineTo(21f, 10f); lineTo(22f, 12f); lineTo(21f, 14f); lineTo(22f, 16f)
+            }
+        }
+    }
+
+    val Eye: ImageVector by lazy {
+        lucideIcon("Eye") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(2f, 12f); curveTo(4.5f, 7f, 8f, 5f, 12f, 5f); curveTo(16f, 5f, 19.5f, 7f, 22f, 12f)
+                curveTo(19.5f, 17f, 16f, 19f, 12f, 19f); curveTo(8f, 19f, 4.5f, 17f, 2f, 12f); close()
+                moveTo(15f, 12f); arcTo(3f, 3f, 0f, true, true, 9f, 12f); arcTo(3f, 3f, 0f, true, true, 15f, 12f)
+            }
+        }
+    }
+
+    val EyeOff: ImageVector by lazy {
+        lucideIcon("EyeOff") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(2f, 2f); lineTo(22f, 22f)
+                moveTo(9.88f, 9.88f); arcTo(3f, 3f, 0f, true, false, 14.12f, 14.12f)
+                moveTo(10.73f, 5.08f); curveTo(11.15f, 5.03f, 11.57f, 5f, 12f, 5f); curveTo(16f, 5f, 19.5f, 7f, 22f, 12f)
+                moveTo(6.61f, 6.61f); curveTo(4.62f, 7.95f, 3.09f, 9.8f, 2f, 12f); curveTo(4.5f, 17f, 8f, 19f, 12f, 19f); curveTo(13.85f, 19f, 15.6f, 18.57f, 17.16f, 17.77f)
+            }
+        }
+    }
+
     private fun lucideIcon(
         name: String,
         buildBlock: ImageVector.Builder.() -> Unit

@@ -206,6 +206,9 @@ interface TelefamChatApi {
         @Body body: UpdateConversationSettingsWireRequest
     ): Response<Unit>
 
+    @GET("v1/chats/messages/{messageId}")
+    suspend fun getMessageEnvelope(@Path("messageId") messageId: String): Response<ChatMessageWireDto>
+
     @POST("v1/chats/messages/{messageId}/view-once-consumed")
     suspend fun markViewOnceConsumed(@Path("messageId") messageId: String): Response<Unit>
 

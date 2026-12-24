@@ -56,6 +56,7 @@ struct MainHomeView: View {
     let initialTab: MainTab
     let onEditProfile: () -> Void
     let onAvatarUpdated: (UIImage) -> Void
+    let onSignOut: () -> Void
 
     @State private var selectedTab: MainTab
     @State private var headerDestination: HeaderDestination?
@@ -63,6 +64,7 @@ struct MainHomeView: View {
     @State private var profileStack: [UserProfileRoute] = []
     @State private var ownerSocialListKind: SocialListKind?
     @StateObject private var chatsStore = ChatsStore()
+    @ObservedObject private var pushManager = TelefamPushManager.shared
     @State private var activeChat: ChatConversationItem?
 
     init(
@@ -72,7 +74,8 @@ struct MainHomeView: View {
         isOnline: Bool,
         initialTab: MainTab = .home,
         onEditProfile: @escaping () -> Void = {},
-        onAvatarUpdated: @escaping (UIImage) -> Void = { _ in }
+        onAvatarUpdated: @escaping (UIImage) -> Void = { _ in },
+        onSignOut: @escaping () -> Void = {}
     ) {
         self.authClient = authClient
         self.ownerUserId = ownerUserId
@@ -81,6 +84,7 @@ struct MainHomeView: View {
         self.initialTab = initialTab
         self.onEditProfile = onEditProfile
         self.onAvatarUpdated = onAvatarUpdated
+        self.onSignOut = onSignOut
         _selectedTab = State(initialValue: initialTab)
     }
 
@@ -234,11 +238,20 @@ struct MainHomeView: View {
                         }
                     }
                 } else if isFullBleedChats {
-                    ChatsView(store: chatsStore) { convo in
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                            activeChat = convo
+                    ChatsView(
+                        store: chatsStore,
+                        onOpenConversation: { convo in
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                                activeChat = convo
+                            }
+                        },
+                        onSignOut: {
+                            activeChat = nil
+                            profileStack.removeAll()
+                            chatsStore.wipeForLogout()
+                            onSignOut()
                         }
-                    }
+                    )
                 } else {
                     // Clean Coming Soon state — zero fake posts, stories, or counts
                     Spacer()
@@ -452,6 +465,28 @@ struct MainHomeView: View {
         .task {
             authClient.startRealtimeStream()
             chatsStore.attach(authClient: authClient, ownerUserId: ownerUserId)
+            pushManager.attach(authClient: authClient, chatsStore: chatsStore, ownerUserId: ownerUserId)
+            pushManager.requestAuthorizationAfterSignIn(ownerUserId: ownerUserId)
+        }
+        .onChange(of: pushManager.pendingConversationDeepLink) { convId in
+            guard let convId, !convId.isEmpty else { return }
+            pushManager.pendingConversationDeepLink = nil
+            selectedTab = .chats
+            headerDestination = nil
+            if let existing = chatsStore.conversations.first(where: { $0.conversationId == convId }) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    activeChat = existing
+                }
+            } else {
+                Task {
+                    await chatsStore.refreshConversations()
+                    if let loaded = chatsStore.conversations.first(where: { $0.conversationId == convId }) {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            activeChat = loaded
+                        }
+                    }
+                }
+            }
         }
         .onDisappear {
             authClient.stopRealtimeStream()

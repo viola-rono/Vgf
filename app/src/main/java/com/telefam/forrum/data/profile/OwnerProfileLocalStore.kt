@@ -120,9 +120,30 @@ class OwnerProfileLocalStore(
     }
 
     @Synchronized
+    fun saveAvatarObjectKey(ownerUserId: String, avatarUrl: String?) {
+        if (ownerUserId.isBlank()) return
+        val key = avatarObjectKey(avatarUrl)
+        val prefKey = avatarMetaKey(ownerUserId)
+        if (key == null) {
+            prefs.edit().remove(prefKey).apply()
+        } else {
+            prefs.edit().putString(prefKey, key).apply()
+        }
+    }
+
+    @Synchronized
+    fun readAvatarObjectKey(ownerUserId: String): String? {
+        if (ownerUserId.isBlank()) return null
+        return prefs.getString(avatarMetaKey(ownerUserId), null)
+    }
+
+    @Synchronized
     fun clearUser(ownerUserId: String) {
         if (ownerUserId.isBlank()) return
-        prefs.edit().remove(cacheKey(ownerUserId)).apply()
+        prefs.edit()
+            .remove(cacheKey(ownerUserId))
+            .remove(avatarMetaKey(ownerUserId))
+            .apply()
         runCatching {
             userBlobDir(ownerUserId).deleteRecursively()
         }
@@ -196,6 +217,10 @@ class OwnerProfileLocalStore(
         return "owner_profile_${sha256Hex(ownerUserId).take(32)}"
     }
 
+    private fun avatarMetaKey(ownerUserId: String): String {
+        return "owner_avatar_key_${sha256Hex(ownerUserId).take(32)}"
+    }
+
     private fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
@@ -212,6 +237,13 @@ class OwnerProfileLocalStore(
         const val MUTATION_ADD_BACKGROUND = "ADD_BACKGROUND"
         const val MUTATION_DELETE_BACKGROUND = "DELETE_BACKGROUND"
         const val MUTATION_REORDER_BACKGROUNDS = "REORDER_BACKGROUNDS"
+
+        fun avatarObjectKey(avatarUrl: String?): String? {
+            if (avatarUrl.isNullOrBlank()) return null
+            val path = avatarUrl.substringBefore('?').substringBefore('#')
+            val key = path.substringAfterLast('/', "").trim()
+            return key.takeIf { it.isNotEmpty() && it.length <= 128 }
+        }
 
         fun newBgBlobKey(id: String = UUID.randomUUID().toString()): String {
             val clean = id.replace(Regex("[^a-zA-Z0-9_-]"), "").take(48)

@@ -163,6 +163,7 @@ fun ChatsListScreen(
                 val active = selectedTab == tab
                 Surface(
                     color = if (active) TelefamRed else circleFill,
+                    contentColor = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
                     shape = RoundedCornerShape(50),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -180,7 +181,7 @@ fun ChatsListScreen(
                         Text(
                             text = tab.label,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (active) Color.White else MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -197,7 +198,11 @@ fun ChatsListScreen(
                         modifier = Modifier.size(34.dp)
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text("Coming Soon", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
+                    Text(
+                        text = "Coming Soon",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
                 }
             }
         } else {
@@ -230,6 +235,7 @@ fun ChatsListScreen(
                             items(filtered, key = { it.conversationId }) { conv ->
                                 ChatConversationRow(
                                     conv = conv,
+                                    isDark = isDark,
                                     isTyping = conv.peerUserId in typingPeerIds,
                                     dividerColor = dividerColor,
                                     onClick = { onOpenConversation(conv) }
@@ -246,6 +252,7 @@ fun ChatsListScreen(
 @Composable
 private fun ChatConversationRow(
     conv: ChatConversationEntity,
+    isDark: Boolean,
     isTyping: Boolean,
     dividerColor: Color,
     onClick: () -> Unit
@@ -282,8 +289,11 @@ private fun ChatConversationRow(
                     } else {
                         Text(
                             text = conv.effectiveDisplayName.take(1).uppercase(),
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -308,10 +318,14 @@ private fun ChatConversationRow(
                 ) {
                     Text(
                         text = conv.effectiveDisplayName,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.1).sp
+                        ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onBackground,
+                        color = if (isDark) Color.White else MaterialTheme.colorScheme.onBackground,
                         modifier = Modifier.weight(1f)
                     )
                     if (conv.isMuted) {
@@ -337,14 +351,16 @@ private fun ChatConversationRow(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (conv.lastMessageIsOutgoing && !isTyping) {
+                        val isFailed = conv.lastMessageStatus == MessageDeliveryState.FAILED.wireValue
+                        val isPending = conv.lastMessageStatus == MessageDeliveryState.PENDING_OFFLINE.wireValue
                         Icon(
-                            imageVector = if (conv.lastMessageStatus == MessageDeliveryState.PENDING_OFFLINE.wireValue) {
-                                LucideIcons.Clock
-                            } else {
-                                LucideIcons.Check
+                            imageVector = when {
+                                isFailed -> LucideIcons.AlertCircle
+                                isPending -> LucideIcons.Clock
+                                else -> LucideIcons.Check
                             },
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            contentDescription = if (isFailed) "Failed" else null,
+                            tint = if (isFailed) TelefamRed else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
@@ -355,8 +371,8 @@ private fun ChatConversationRow(
                     }
                     Text(
                         text = if (isTyping) "typing…" else conv.lastMessagePreview,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (isTyping) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Normal),
+                        color = if (isTyping) Color(0xFF10B981) else if (isDark) Color(0xFFC8C8D2) else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)

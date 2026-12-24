@@ -6,6 +6,7 @@ private let telefamBgRefreshId = "com.telefam.forrum.app.refresh"
 
 @main
 struct TelefamApp: App {
+    @UIApplicationDelegateAdaptor(TelefamAppDelegate.self) private var appDelegate
     @AppStorage("telefam_theme_mode") private var themeRaw: String = TelefamThemeMode.system.rawValue
     @AppStorage("telefam_onboarding_done") private var onboardingDone: Bool = false
 
@@ -104,6 +105,19 @@ struct TelefamApp: App {
                     },
                     onAvatarUpdated: { updatedImage in
                         profileAvatar = updatedImage
+                    },
+                    onSignOut: {
+                        Task {
+                            await TelefamPushManager.shared.revokeAndClearForLogout()
+                            await authClient.logout()
+                            session = nil
+                            profileName = ""
+                            profileUsername = ""
+                            profileAvatar = nil
+                            homeInitialTab = .home
+                            returnToProfileTab = false
+                            withAnimation(.spring()) { screen = .phoneAuth }
+                        }
                     }
                 )
                 .id(homeInitialTab)

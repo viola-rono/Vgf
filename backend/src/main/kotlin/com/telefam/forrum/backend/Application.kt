@@ -31,6 +31,9 @@ import com.telefam.forrum.backend.profile.ProfileValidator
 import com.telefam.forrum.backend.chat.ChatDatabase
 import com.telefam.forrum.backend.chat.ChatWebSocketHub
 import com.telefam.forrum.backend.chat.installChatRoutes
+import com.telefam.forrum.backend.push.PushDatabase
+import com.telefam.forrum.backend.push.PushDispatchService
+import com.telefam.forrum.backend.push.installPushRoutes
 import com.telefam.forrum.backend.realtime.RealtimeEventHub
 import com.telefam.forrum.backend.security.CryptoService
 import com.telefam.forrum.backend.security.JwtService
@@ -384,6 +387,19 @@ fun Application.configureTelefamAuthServer(
                 HttpStatusCode.BadRequest,
                 ApiErrorResponse(
                     errorCode = "INVALID_REQUEST",
+                    message = "Something went wrong. Please try again."
+                )
+            )
+        }
+        exception<java.sql.SQLException> { call, cause ->
+            logger.error(
+                "request_id={} event=db_error sql_state={} error_code={} type={}",
+                call.callId, cause.sqlState, cause.errorCode, cause::class.simpleName, cause
+            )
+            call.respond(
+                HttpStatusCode.InternalServerError,
+                ApiErrorResponse(
+                    errorCode = "INTERNAL_ERROR",
                     message = "Something went wrong. Please try again."
                 )
             )
@@ -915,9 +931,11 @@ fun Application.configureTelefamAuthServer(
                         )
                     }
                     is ImageValidationResult.Reencoded -> {
-                        val avatarKey = imageService.saveConfinedAvatar(result.jpegBytes)
+                        val avatarKey = "${UUID.randomUUID()}.jpg"
+                        database.saveMediaBlob("avatar", avatarKey, userId, result.jpegBytes)
                         val previousKey = database.updateAvatarKeyWithRls(userId, avatarKey)
                         if (!previousKey.isNullOrBlank() && previousKey != avatarKey) {
+                            runCatching { database.deleteMediaBlob("avatar", previousKey, userId) }
                             imageService.deleteConfinedAvatar(previousKey)
                         }
                         database.appendAuditLog("AVATAR_UPLOAD", "SUCCESS", requestId, userId)
@@ -942,21 +960,26 @@ fun Application.configureTelefamAuthServer(
             }
 
             get("/avatar/{avatarKey}") {
+                val requestId = call.callId.orEmpty()
                 val avatarKey = call.parameters["avatarKey"]?.trim().orEmpty()
                 val expParam = call.request.queryParameters["exp"]
                 val sigParam = call.request.queryParameters["sig"]
 
                 if (!avatarUrlSigner.verifySignature(avatarKey, expParam, sigParam)) {
+                    logger.warn("request_id={} event=avatar_sig_rejected key={}", requestId, avatarKey.take(12))
                     call.respond(
                         HttpStatusCode.Forbidden,
                         ApiErrorResponse("FORBIDDEN", "Access denied.")
                     )
                     return@get
                 }
-                val bytes = imageService.readConfinedAvatar(avatarKey) ?: run {
-                    call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Not found."))
-                    return@get
-                }
+                val bytes = database.readMediaBlob("avatar", avatarKey)
+                    ?: imageService.readConfinedAvatar(avatarKey)
+                    ?: run {
+                        logger.warn("request_id={} event=avatar_not_found key={}", requestId, avatarKey.take(12))
+                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Not found."))
+                        return@get
+                    }
                 call.response.header("X-Content-Type-Options", "nosniff")
                 call.response.header("Content-Security-Policy", "default-src 'none'")
                 call.response.header(HttpHeaders.CacheControl, "private, max-age=300")
@@ -1037,7 +1060,8 @@ fun Application.configureTelefamAuthServer(
                             )
                         }
                         is ImageValidationResult.Reencoded -> {
-                            val imageKey = imageService.saveConfinedBackground(result.jpegBytes)
+                            val imageKey = "${UUID.randomUUID()}.jpg"
+                            database.saveMediaBlob("background", imageKey, userId, result.jpegBytes)
                             when (val dbDecision = database.addBackgroundPhotoWithRls(userId, imageKey, result.width, result.height)) {
                                 is BackgroundAddDecision.Added -> {
                                     database.appendAuditLog("BACKGROUND_UPLOAD", "SUCCESS", requestId, userId)
@@ -1058,14 +1082,14 @@ fun Application.configureTelefamAuthServer(
                                     )
                                 }
                                 BackgroundAddDecision.LimitReached -> {
-                                    imageService.deleteConfinedBackground(imageKey)
+                                    runCatching { database.deleteMediaBlob("background", imageKey, userId) }
                                     call.respond(
                                         HttpStatusCode.Conflict,
                                         ApiErrorResponse("MAX_BACKGROUNDS_REACHED", "Maximum 5 background photos.")
                                     )
                                 }
                                 BackgroundAddDecision.NotFound -> {
-                                    imageService.deleteConfinedBackground(imageKey)
+                                    runCatching { database.deleteMediaBlob("background", imageKey, userId) }
                                     call.respond(
                                         HttpStatusCode.NotFound,
                                         ApiErrorResponse("NOT_FOUND", "Profile not found.")
@@ -1134,6 +1158,7 @@ fun Application.configureTelefamAuthServer(
 
                     when (val decision = database.deleteBackgroundPhotoWithRls(userId, photoId)) {
                         is BackgroundDeleteDecision.Deleted -> {
+                            runCatching { database.deleteMediaBlob("background", decision.deletedImageKey, userId) }
                             imageService.deleteConfinedBackground(decision.deletedImageKey)
                             database.appendAuditLog("BACKGROUND_DELETE", "SUCCESS", requestId, userId)
                             eventHub.publishBroadcast(
@@ -1159,21 +1184,26 @@ fun Application.configureTelefamAuthServer(
                 }
 
                 get("/{imageKey}") {
+                    val requestId = call.callId.orEmpty()
                     val imageKey = call.parameters["imageKey"]?.trim().orEmpty()
                     val expParam = call.request.queryParameters["exp"]
                     val sigParam = call.request.queryParameters["sig"]
 
                     if (!avatarUrlSigner.verifyBackgroundSignature(imageKey, expParam, sigParam)) {
+                        logger.warn("request_id={} event=bg_sig_rejected key={}", requestId, imageKey.take(12))
                         call.respond(
                             HttpStatusCode.Forbidden,
                             ApiErrorResponse("FORBIDDEN", "Access denied.")
                         )
                         return@get
                     }
-                    val bytes = imageService.readConfinedBackground(imageKey) ?: run {
-                        call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Not found."))
-                        return@get
-                    }
+                    val bytes = database.readMediaBlob("background", imageKey)
+                        ?: imageService.readConfinedBackground(imageKey)
+                        ?: run {
+                            logger.warn("request_id={} event=bg_not_found key={}", requestId, imageKey.take(12))
+                            call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Not found."))
+                            return@get
+                        }
                     call.response.header("X-Content-Type-Options", "nosniff")
                     call.response.header("Content-Security-Policy", "default-src 'none'")
                     call.response.header(HttpHeaders.CacheControl, "private, max-age=300")
@@ -1677,16 +1707,19 @@ fun Application.configureTelefamAuthServer(
                 val targetId = runCatching {
                     UUID.fromString(call.parameters["targetUserId"]?.trim().orEmpty())
                 }.getOrNull() ?: run {
+                    logger.warn("request_id={} event=report_invalid_target actor={}", requestId, userId)
                     call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Invalid user."))
                     return@post
                 }
                 val idemKey = call.request.header("Idempotency-Key")?.trim().orEmpty()
                 if (!ContactsValidator.isValidIdempotencyKey(idemKey)) {
+                    logger.warn("request_id={} event=report_missing_idempotency actor={} target={}", requestId, userId, targetId)
                     call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("IDEMPOTENCY_REQUIRED", "Missing request key."))
                     return@post
                 }
                 val body = call.receive<ReportUserRequest>()
                 val reason = ReportReason.fromWire(body.reason) ?: run {
+                    logger.warn("request_id={} event=report_invalid_reason actor={} target={}", requestId, userId, targetId)
                     call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REASON", "Select a reason."))
                     return@post
                 }
@@ -1728,6 +1761,7 @@ fun Application.configureTelefamAuthServer(
                         call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_REQUEST", "Not allowed."))
                     }
                     ReportSubmitDecision.TargetNotFound -> {
+                        logger.warn("request_id={} event=report_target_not_found actor={} target={}", requestId, userId, targetId)
                         call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "User unavailable."))
                     }
                 }
@@ -1772,6 +1806,25 @@ fun Application.configureTelefamAuthServer(
             }
         }
 
+        val pushDb = PushDatabase(database)
+        val pushDispatcher = PushDispatchService(
+            pushDb = pushDb,
+            avatarUrlSigner = avatarUrlSigner,
+            publicBaseUrl = config.publicBaseUrl,
+            fcmServiceAccountJson = config.fcmServiceAccountJson,
+            apnsKeyP8 = config.apnsKeyP8,
+            apnsKeyId = config.apnsKeyId,
+            apnsTeamId = config.apnsTeamId,
+            apnsBundleId = config.apnsBundleId,
+            apnsUseSandbox = config.apnsUseSandbox
+        )
+        installPushRoutes(
+            authDb = database,
+            pushDb = pushDb,
+            jwtService = jwtService,
+            crypto = crypto
+        )
+
         val chatDb = ChatDatabase(database)
         val chatHub = ChatWebSocketHub()
         installChatRoutes(
@@ -1781,7 +1834,8 @@ fun Application.configureTelefamAuthServer(
             jwtService = jwtService,
             crypto = crypto,
             publicBaseUrl = config.publicBaseUrl,
-            avatarUrlSigner = avatarUrlSigner
+            avatarUrlSigner = avatarUrlSigner,
+            pushDispatcher = pushDispatcher
         )
     }
 }

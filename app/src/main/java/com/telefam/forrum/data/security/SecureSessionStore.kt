@@ -96,6 +96,23 @@ class SecureSessionStore(
         _session.value = null
     }
 
+    /**
+     * Rotates the opaque device identifier after server logout so a subsequent login
+     * on the same device registers a fresh E2EE PQXDH device bundle with zero cross-account linkage.
+     */
+    @Synchronized
+    fun rotateDeviceId(): String {
+        val newId = UUID.randomUUID().toString()
+        val encrypted = runCatching { cipher.encrypt(newId) }.getOrNull()
+        if (encrypted != null) {
+            prefs.edit().putString(KEY_DEVICE_ID, encrypted).apply()
+        } else {
+            prefs.edit().remove(KEY_DEVICE_ID).apply()
+        }
+        cachedDeviceId = newId
+        return newId
+    }
+
     private fun readSessionInternal(): StoredSession? {
         val encrypted = prefs.getString(KEY_SESSION, null) ?: return null
         val json = runCatching { cipher.decrypt(encrypted) }.getOrNull() ?: run {

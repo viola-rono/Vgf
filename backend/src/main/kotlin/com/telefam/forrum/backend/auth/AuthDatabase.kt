@@ -1800,31 +1800,36 @@ class AuthDatabase(
         viewerId: UUID,
         targetUserId: UUID,
         nickname: String
-    ): NicknameMutationDecision = withUserRlsTx(viewerId) { conn ->
-        if (viewerId == targetUserId) return@withUserRlsTx NicknameMutationDecision.SelfActionNotAllowed
+    ): NicknameMutationDecision {
+        if (viewerId == targetUserId) return NicknameMutationDecision.SelfActionNotAllowed
 
-        val targetExists = conn.prepareStatement(
-            "SELECT 1 FROM users WHERE id = ? AND is_active = TRUE AND profile_completed = TRUE LIMIT 1"
-        ).use { stmt ->
-            stmt.setObject(1, targetUserId)
-            stmt.executeQuery().use { rs -> rs.next() }
+        // users table RLS isolates rows to app.current_user_id; verify target existence in service context first.
+        val targetExists = withAuthServiceTx { conn ->
+            conn.prepareStatement(
+                "SELECT 1 FROM users WHERE id = ? AND is_active = TRUE AND profile_completed = TRUE LIMIT 1"
+            ).use { stmt ->
+                stmt.setObject(1, targetUserId)
+                stmt.executeQuery().use { rs -> rs.next() }
+            }
         }
-        if (!targetExists) return@withUserRlsTx NicknameMutationDecision.TargetNotFoundOrUnavailable
+        if (!targetExists) return NicknameMutationDecision.TargetNotFoundOrUnavailable
 
-        conn.prepareStatement(
-            """
-            INSERT INTO user_nicknames (viewer_id, target_id, nickname, updated_at)
-            VALUES (?, ?, ?, NOW())
-            ON CONFLICT (viewer_id, target_id)
-            DO UPDATE SET nickname = EXCLUDED.nickname, updated_at = NOW()
-            """.trimIndent()
-        ).use { stmt ->
-            stmt.setObject(1, viewerId)
-            stmt.setObject(2, targetUserId)
-            stmt.setString(3, nickname)
-            stmt.executeUpdate()
+        return withUserRlsTx(viewerId) { conn ->
+            conn.prepareStatement(
+                """
+                INSERT INTO user_nicknames (viewer_id, target_id, nickname, updated_at)
+                VALUES (?, ?, ?, NOW())
+                ON CONFLICT (viewer_id, target_id)
+                DO UPDATE SET nickname = EXCLUDED.nickname, updated_at = NOW()
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setObject(1, viewerId)
+                stmt.setObject(2, targetUserId)
+                stmt.setString(3, nickname)
+                stmt.executeUpdate()
+            }
+            NicknameMutationDecision.Applied(targetUserId, nickname)
         }
-        NicknameMutationDecision.Applied(targetUserId, nickname)
     }
 
     fun deleteNicknameWithRls(
@@ -2045,6 +2050,67 @@ class AuthDatabase(
             stmt.setString(index, value)
         } else {
             stmt.setNull(index, Types.VARCHAR)
+        }
+    }
+
+    fun saveMediaBlob(
+        mediaType: String,
+        objectKey: String,
+        ownerUserId: UUID,
+        jpegBytes: ByteArray
+    ) {
+        require(mediaType == "avatar" || mediaType == "background") { "Invalid media type" }
+        require(jpegBytes.isNotEmpty() && jpegBytes.size <= 1_048_576) { "Invalid media size" }
+        withUserRlsTx(ownerUserId) { conn ->
+            conn.prepareStatement(
+                """
+                INSERT INTO media_blobs (media_type, object_key, owner_user_id, content_type, data, byte_size)
+                VALUES (?, ?, ?, 'image/jpeg', ?, ?)
+                ON CONFLICT (media_type, object_key)
+                DO UPDATE SET data = EXCLUDED.data, byte_size = EXCLUDED.byte_size, created_at = NOW()
+                WHERE media_blobs.owner_user_id = EXCLUDED.owner_user_id
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setString(1, mediaType)
+                stmt.setString(2, objectKey)
+                stmt.setObject(3, ownerUserId)
+                stmt.setBytes(4, jpegBytes)
+                stmt.setInt(5, jpegBytes.size)
+                stmt.executeUpdate()
+            }
+        }
+    }
+
+    fun readMediaBlob(mediaType: String, objectKey: String): ByteArray? {
+        if (mediaType != "avatar" && mediaType != "background") return null
+        return withAuthServiceTx { conn ->
+            conn.prepareStatement(
+                """
+                SELECT data FROM media_blobs
+                WHERE media_type = ? AND object_key = ?
+                LIMIT 1
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setString(1, mediaType)
+                stmt.setString(2, objectKey)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getBytes("data") else null
+                }
+            }
+        }
+    }
+
+    fun deleteMediaBlob(mediaType: String, objectKey: String, ownerUserId: UUID) {
+        if (mediaType != "avatar" && mediaType != "background") return
+        withUserRlsTx(ownerUserId) { conn ->
+            conn.prepareStatement(
+                "DELETE FROM media_blobs WHERE media_type = ? AND object_key = ? AND owner_user_id = ?"
+            ).use { stmt ->
+                stmt.setString(1, mediaType)
+                stmt.setString(2, objectKey)
+                stmt.setObject(3, ownerUserId)
+                stmt.executeUpdate()
+            }
         }
     }
 

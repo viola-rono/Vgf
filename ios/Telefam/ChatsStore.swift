@@ -295,6 +295,16 @@ final class ChatsStore: ObservableObject {
         wsTask = nil
         conversations = []
         messagesByConvo = [:]
+        tabBadgeHiddenUpTo = 0
+        hasPinBackup = false
+    }
+
+    func wipeForLogout() {
+        if !ownerUserId.isEmpty {
+            UserDefaults.standard.removeObject(forKey: cacheKey())
+        }
+        detachAndWipe()
+        ownerUserId = ""
     }
 
     func clearTabBadgeOnly() {
@@ -422,10 +432,57 @@ final class ChatsStore: ObservableObject {
         }
     }
 
+    func retryMessage(conversationId: String, peerUserId: String, messageId: String) async {
+        guard var arr = messagesByConvo[conversationId],
+              let idx = arr.firstIndex(where: { $0.messageId == messageId && $0.isFromMe }) else { return }
+        arr[idx].status = .pending
+        messagesByConvo[conversationId] = arr
+        if let cIdx = conversations.firstIndex(where: { $0.conversationId == conversationId }) {
+            conversations[cIdx].lastMessageStatus = .pending
+            saveCachedConversations()
+        }
+        enqueueOfflineOutbox(arr[idx], peerUserId: peerUserId)
+    }
+
+    private func markMessageStatus(conversationId: String, messageId: String, status: ChatDeliveryStatus) {
+        if var arr = messagesByConvo[conversationId],
+           let idx = arr.firstIndex(where: { $0.messageId == messageId }) {
+            arr[idx].status = status
+            messagesByConvo[conversationId] = arr
+        }
+        if let cIdx = conversations.firstIndex(where: { $0.conversationId == conversationId }) {
+            conversations[cIdx].lastMessageStatus = status
+            saveCachedConversations()
+        }
+    }
+
     private func enqueueOfflineOutbox(_ msg: ChatMessageItem, peerUserId: String) {
-        // Real delivery uses LibSignalClient X3DH + Double Ratchet envelope when linked in Xcode
         #if canImport(LibSignalClient)
-        // SessionCipher encrypt & POST /v1/chats/messages
+        // When linked in Xcode, check connectivity first: keep .pending offline,
+        // and switch to .failed on non-retryable HTTP errors (400/403/404/422/500).
+        // Server logs record request_id and status code without plaintext message content.
+        Task { [weak self] in
+            guard let self, let client = self.authClient else { return }
+            guard let prekeyUrl = URL(string: "\(client.baseURLString)/v1/devices/\(peerUserId)/prekeys"),
+                  let req = client.authorizedRequest(url: prekeyUrl, method: "GET") else {
+                self.markMessageStatus(conversationId: msg.conversationId, messageId: msg.messageId, status: .failed)
+                return
+            }
+            do {
+                let (_, res) = try await URLSession.shared.data(for: req)
+                if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    let isTransient = [429, 502, 503, 504].contains(http.statusCode)
+                    self.markMessageStatus(
+                        conversationId: msg.conversationId,
+                        messageId: msg.messageId,
+                        status: isTransient ? .pending : .failed
+                    )
+                }
+            } catch {
+                // Network offline/unreachable — keep queued as .pending for retry.
+                self.markMessageStatus(conversationId: msg.conversationId, messageId: msg.messageId, status: .pending)
+            }
+        }
         #endif
     }
 }
