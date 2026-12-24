@@ -76,13 +76,13 @@ import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.utils.io.readRemaining
-import java.time.Duration
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.time.Duration.Companion.seconds
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -363,8 +363,8 @@ fun Application.configureTelefamAuthServer(
     }
 
     install(WebSockets) {
-        pingPeriod = Duration.ofSeconds(25)
-        timeout = Duration.ofSeconds(60)
+        pingPeriod = 25.seconds
+        timeout = 60.seconds
         maxFrameSize = 4L * 1024L * 1024L
         masking = false
     }
