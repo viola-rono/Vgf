@@ -89,6 +89,7 @@ import com.telefam.forrum.ui.components.SocialListSheet
 import com.telefam.forrum.ui.components.TelefamLogoBadge
 import com.telefam.forrum.ui.components.TelefamWordmark
 import com.telefam.forrum.ui.icons.LucideIcons
+import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.TelefamRed
 import com.telefam.forrum.ui.theme.TelefamRedBright
 import com.telefam.forrum.ui.theme.TelefamRedDeep
@@ -175,6 +176,7 @@ fun HomeScreen(
     onPollLinkSession: (suspend (String, java.security.KeyPair) -> Result<Int?>)? = null,
     onApproveScannedQr: (suspend (String) -> Result<Unit>)? = null,
     onSelectThemeMode: (ThemeMode) -> Unit = {},
+    onSelectChatTheme: (ChatThemeId) -> Unit = {},
     onUpdateNotificationPreferences: (NotificationPreferences) -> Unit = {},
     onNotificationPermissionResult: (Boolean) -> Unit = {},
     onSignOut: () -> Unit = {},
@@ -430,6 +432,7 @@ fun HomeScreen(
                 conversation = activeConv,
                 messages = uiState.activeChatMessages,
                 isPeerTyping = activeConv.peerUserId in uiState.typingPeerIds,
+                chatTheme = uiState.chatTheme,
                 klipdrop = klipdropRepository,
                 voiceController = voiceController,
                 onBack = onCloseChatRoom,
@@ -455,10 +458,12 @@ fun HomeScreen(
             BackHandler(enabled = !uiState.isSigningOut) { onSetShowChatsSettings(false) }
             ChatsSettingsScreen(
                 themeMode = uiState.themeMode,
+                chatTheme = uiState.chatTheme,
                 isSigningOut = uiState.isSigningOut,
                 notificationPreferences = uiState.notificationPreferences,
                 onUpdateNotificationPreferences = onUpdateNotificationPreferences,
                 onSelectThemeMode = onSelectThemeMode,
+                onSelectChatTheme = onSelectChatTheme,
                 onBack = { onSetShowChatsSettings(false) },
                 onOpenPinBackup = { onSetShowPinBackupDialog(true) },
                 onOpenLinkedDevices = { onSetShowLinkedDevicesSheet(true) },

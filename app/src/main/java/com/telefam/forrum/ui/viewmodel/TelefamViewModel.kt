@@ -72,6 +72,7 @@ import com.telefam.forrum.data.network.UpdateProfileRequest
 import com.telefam.forrum.data.realtime.RealtimeSocialEvent
 import com.telefam.forrum.data.realtime.TelefamRealtimeClient
 import com.telefam.forrum.data.sync.SessionSyncWorker
+import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.ThemeMode
 import android.graphics.BitmapFactory
 import java.util.UUID
@@ -110,6 +111,7 @@ data class TelefamUiState(
     val initialized: Boolean = false,
     val destination: TelefamDestination = TelefamDestination.Welcome,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
     val isOnline: Boolean = true,
     val session: StoredSession? = null,
     // Phone auth state
@@ -291,6 +293,11 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
+            preferences.chatTheme.collect { theme ->
+                _uiState.update { it.copy(chatTheme = theme) }
+            }
+        }
+        viewModelScope.launch {
             sessionStore.session.collect { stored ->
                 _uiState.update { state ->
                     val nextDestination = when {
@@ -411,6 +418,12 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch {
             preferences.setThemeMode(mode)
+        }
+    }
+
+    fun setChatTheme(theme: ChatThemeId) {
+        viewModelScope.launch {
+            preferences.setChatTheme(theme)
         }
     }
 

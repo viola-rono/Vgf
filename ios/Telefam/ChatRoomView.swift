@@ -8,11 +8,20 @@ struct ChatRoomView: View {
     let onBack: () -> Void
     let onOpenPeerProfile: () -> Void
 
+    @AppStorage("telefam_chat_theme") private var chatThemeRaw: String = TelefamChatTheme.classic.rawValue
+    @Environment(\.colorScheme) private var colorScheme
     @State private var inputText = ""
     @State private var showGifPicker = false
     @State private var greetingSticker: KlipdropItemDTO?
     @State private var isScreenCaptured = UIScreen.main.isCaptured
     @State private var toastText: String?
+
+    private var chatTheme: TelefamChatTheme {
+        TelefamChatTheme.from(raw: chatThemeRaw)
+    }
+
+    private var isDark: Bool { colorScheme == .dark }
+    private var themePalette: ChatThemePalette { chatTheme.palette(isDark: isDark) }
 
     private var messages: [ChatMessageItem] {
         store.messagesByConvo[conversation.conversationId] ?? []
@@ -21,7 +30,7 @@ struct ChatRoomView: View {
     var body: some View {
         ZStack {
             // Stationary Light / Dark doodle wallpaper matching Android
-            ChatBackgroundView()
+            ChatBackgroundView(theme: chatTheme)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -91,6 +100,7 @@ struct ChatRoomView: View {
                     .background(.ultraThinMaterial)
                     .clipShape(Capsule())
                 }
+                .frame(maxWidth: 840)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
 
@@ -144,8 +154,10 @@ struct ChatRoomView: View {
                                     .frame(minHeight: 46)
                                 }
                             }
+                            .frame(maxWidth: 840)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity)
                         }
                     }
                 }
@@ -210,10 +222,11 @@ struct ChatRoomView: View {
                                 .font(.system(size: 18, weight: .semibold))
                                 .foregroundColor(.white)
                                 .frame(width: 48, height: 48)
-                                .background(Color(red: 0.35, green: 0.49, blue: 1.0))
+                                .background(themePalette.accent)
                                 .clipShape(Circle())
                         }
                     }
+                    .frame(maxWidth: 840)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                 }
@@ -274,8 +287,8 @@ struct ChatRoomView: View {
     }
 
     private func bubbleView(_ msg: ChatMessageItem, ratio: CGFloat) -> some View {
-        let colorTop = scrollGradientColor(ratio)
-        let colorBottom = scrollGradientColor(min(1, ratio + 0.14))
+        let colorTop = themePalette.scrollColor(ratio)
+        let colorBottom = themePalette.scrollColor(min(1, ratio + 0.14))
         return HStack {
             if msg.isFromMe { Spacer(minLength: 56) }
             VStack(alignment: .trailing, spacing: 2) {
@@ -290,13 +303,13 @@ struct ChatRoomView: View {
                 } else {
                     Text(msg.bodyText)
                         .font(.inter(15, weight: .regular))
-                        .foregroundColor(msg.isFromMe ? .white : .primary)
+                        .foregroundColor(msg.isFromMe ? .white : themePalette.incomingText)
                 }
                 if msg.isFromMe {
                     if msg.status == .failed {
                         Button {
                             Task {
-                                await chatsStore.retryMessage(
+                                await store.retryMessage(
                                     conversationId: conversation.conversationId,
                                     peerUserId: conversation.peerUserId,
                                     messageId: msg.messageId
@@ -329,26 +342,12 @@ struct ChatRoomView: View {
                     } else if msg.isFromMe {
                         LinearGradient(colors: [colorTop, colorBottom], startPoint: .top, endPoint: .bottom)
                     } else {
-                        Color(UIColor.secondarySystemBackground).opacity(0.95)
+                        themePalette.incomingSurface
                     }
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: 18))
             if !msg.isFromMe { Spacer(minLength: 56) }
-        }
-    }
-
-    private func scrollGradientColor(_ t: CGFloat) -> Color {
-        let clamped = max(0, min(1, t))
-        if clamped < 0.35 {
-            let k = clamped / 0.35
-            return Color(red: 1.0 - 0.13 * k, green: 0.43 - 0.09 * k, blue: 0.53 + 0.07 * k)
-        } else if clamped < 0.7 {
-            let k = (clamped - 0.35) / 0.35
-            return Color(red: 0.87 - 0.26 * k, green: 0.34 - 0.01 * k, blue: 0.60 + 0.26 * k)
-        } else {
-            let k = (clamped - 0.7) / 0.3
-            return Color(red: 0.61 - 0.26 * k, green: 0.33 + 0.16 * k, blue: 0.86 + 0.14 * k)
         }
     }
 

@@ -205,6 +205,7 @@ fun TelefamApp(
                         viewModel.chatRepository.approveScannedQr(ownerId, raw)
                     },
                     onSelectThemeMode = viewModel::setThemeMode,
+                    onSelectChatTheme = viewModel::setChatTheme,
                     onUpdateNotificationPreferences = viewModel::updateNotificationPreferences,
                     onNotificationPermissionResult = viewModel::onNotificationPermissionResult,
                     onSignOut = viewModel::signOut

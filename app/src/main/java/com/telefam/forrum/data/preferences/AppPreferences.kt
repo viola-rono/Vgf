@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.telefam.forrum.data.push.NotificationPreferences
+import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -23,6 +24,7 @@ private val Context.telefamPrefsDataStore: DataStore<Preferences> by preferences
 class AppPreferences(private val context: Context) {
     private val keyOnboardingDone = booleanPreferencesKey("onboarding_done")
     private val keyThemeMode = stringPreferencesKey("theme_mode")
+    private val keyChatTheme = stringPreferencesKey("chat_theme_id")
 
     val onboardingCompleted: Flow<Boolean> =
         context.applicationContext.telefamPrefsDataStore.data.map { prefs ->
@@ -36,6 +38,11 @@ class AppPreferences(private val context: Context) {
                 ThemeMode.DARK.name -> ThemeMode.DARK
                 else -> ThemeMode.SYSTEM
             }
+        }
+
+    val chatTheme: Flow<ChatThemeId> =
+        context.applicationContext.telefamPrefsDataStore.data.map { prefs ->
+            ChatThemeId.fromStorageKey(prefs[keyChatTheme])
         }
 
     fun getNotificationPreferences(userId: String): Flow<NotificationPreferences> =
@@ -87,6 +94,12 @@ class AppPreferences(private val context: Context) {
     suspend fun setThemeMode(mode: ThemeMode) {
         context.applicationContext.telefamPrefsDataStore.edit { prefs ->
             prefs[keyThemeMode] = mode.name
+        }
+    }
+
+    suspend fun setChatTheme(theme: ChatThemeId) {
+        context.applicationContext.telefamPrefsDataStore.edit { prefs ->
+            prefs[keyChatTheme] = theme.storageKey
         }
     }
 }

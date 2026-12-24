@@ -1399,6 +1399,25 @@ object LucideIcons {
         }
     }
 
+    val Palette: ImageVector by lazy {
+        lucideIcon("Palette") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 22f)
+                arcTo(10f, 10f, 0f, true, true, 22f, 12f)
+                curveTo(22f, 14.5f, 20f, 16f, 17.5f, 16f)
+                lineTo(15.5f, 16f)
+                arcTo(2f, 2f, 0f, false, false, 13.5f, 18f)
+                curveTo(13.5f, 19.2f, 14.2f, 20f, 14.2f, 20.6f)
+                curveTo(14.2f, 21.4f, 13.3f, 22f, 12f, 22f)
+                close()
+                moveTo(7.5f, 12f); lineTo(7.51f, 12f)
+                moveTo(9.5f, 7.5f); lineTo(9.51f, 7.5f)
+                moveTo(14.5f, 7.5f); lineTo(14.51f, 7.5f)
+                moveTo(17f, 11.5f); lineTo(17.01f, 11.5f)
+            }
+        }
+    }
+
     val FolderOpen: ImageVector by lazy {
         lucideIcon("FolderOpen") {
             path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {

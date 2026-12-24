@@ -18,7 +18,8 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.example.R
+import com.telefam.forrum.ui.theme.ChatThemeId
+import com.telefam.forrum.ui.theme.buildDarkHueInvertColorFilter
 
 enum class ChatBackgroundMode {
     CROP_TO_FILL,
@@ -95,16 +96,14 @@ object ChatBackgroundLayoutMath {
 @Composable
 fun ChatBackgroundLayer(
     modifier: Modifier = Modifier,
+    chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
     highContrast: Boolean = false
 ) {
     val context = LocalContext.current
     val baseColor = MaterialTheme.colorScheme.background
     val isDarkTheme = baseColor.luminance() < 0.5f
-    val drawableRes = if (isDarkTheme) {
-        R.drawable.bg_chat_doodle_dark
-    } else {
-        R.drawable.bg_chat_doodle_light
-    }
+    val drawableRes = chatTheme.drawableRes(isDarkTheme)
+    val needsDarkHueInvert = chatTheme.needsDarkHueInvert(isDarkTheme)
 
     val bitmap: Bitmap? = remember(context.applicationContext, drawableRes) {
         val options = BitmapFactory.Options().apply {
@@ -115,10 +114,13 @@ fun ChatBackgroundLayer(
         }.getOrNull()
     }
 
-    val shaderPaint = remember(bitmap) {
+    val darkHueInvertFilter = remember { buildDarkHueInvertColorFilter() }
+
+    val shaderPaint = remember(bitmap, needsDarkHueInvert) {
         bitmap?.let { bmp ->
             android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG).apply {
                 shader = BitmapShader(bmp, Shader.TileMode.MIRROR, Shader.TileMode.MIRROR)
+                colorFilter = if (needsDarkHueInvert) darkHueInvertFilter else null
             }
         }
     }

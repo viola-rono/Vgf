@@ -257,7 +257,9 @@ struct ChatsSettingsSheet: View {
     @ObservedObject private var pushManager = TelefamPushManager.shared
     let onSignOut: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("telefam_theme_mode") private var themeRaw: String = TelefamThemeMode.system.rawValue
+    @AppStorage("telefam_chat_theme") private var chatThemeRaw: String = TelefamChatTheme.classic.rawValue
     @State private var showPinSheet = false
     @State private var showQrSheet = false
     @State private var showLogoutConfirm = false
@@ -274,6 +276,90 @@ struct ChatsSettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
+
+                Section("Chat Theme") {
+                    let isDark = colorScheme == .dark
+                    let selectedTheme = TelefamChatTheme.from(raw: chatThemeRaw)
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 118, maximum: 180), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(TelefamChatTheme.allCases) { theme in
+                            let palette = theme.palette(isDark: isDark)
+                            let active = theme == selectedTheme
+                            Button {
+                                chatThemeRaw = theme.rawValue
+                            } label: {
+                                VStack(spacing: 0) {
+                                    ZStack {
+                                        if theme.needsDarkHueInvert(isDark: isDark) {
+                                            Image(theme.imageName)
+                                                .resizable()
+                                                .scaledToFill()
+                                                .colorInvert()
+                                                .hueRotation(.degrees(180))
+                                                .brightness(-0.08)
+                                        } else {
+                                            Image(theme.imageName)
+                                                .resizable()
+                                                .scaledToFill()
+                                        }
+                                        VStack(spacing: 5) {
+                                            HStack {
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .fill(palette.incomingSurface)
+                                                    .frame(width: 52, height: 13)
+                                                Spacer()
+                                            }
+                                            HStack {
+                                                Spacer()
+                                                RoundedRectangle(cornerRadius: 6)
+                                                    .fill(
+                                                        LinearGradient(
+                                                            colors: [
+                                                                palette.stops.first?.color ?? palette.accent,
+                                                                palette.stops.last?.color ?? palette.accent
+                                                            ],
+                                                            startPoint: .top,
+                                                            endPoint: .bottom
+                                                        )
+                                                    )
+                                                    .frame(width: 58, height: 13)
+                                            }
+                                        }
+                                        .padding(8)
+                                    }
+                                    .frame(height: 82)
+                                    .frame(maxWidth: .infinity)
+                                    .clipped()
+                                    .overlay(alignment: .topTrailing) {
+                                        if active {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 18, weight: .bold))
+                                                .foregroundColor(palette.accent)
+                                                .background(Circle().fill(Color.white).padding(2))
+                                                .padding(6)
+                                        }
+                                    }
+
+                                    Text(theme.label)
+                                        .font(.inter(12, weight: active ? .bold : .medium))
+                                        .foregroundColor(active ? palette.accent : .primary)
+                                        .frame(maxWidth: .infinity, minHeight: 30)
+                                        .background(Color(UIColor.secondarySystemGroupedBackground))
+                                }
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(active ? palette.accent : Color.secondary.opacity(0.25), lineWidth: active ? 2.5 : 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(theme.label)
+                        }
+                    }
+                    .padding(.vertical, 4)
                 }
 
                 Section {

@@ -11,12 +11,15 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -61,10 +65,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -84,8 +94,10 @@ import com.telefam.forrum.data.chat.SafetyNumberInfo
 import com.telefam.forrum.data.push.NotificationPreferences
 import com.telefam.forrum.data.push.TelefamNotificationManager
 import com.telefam.forrum.ui.icons.LucideIcons
+import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.TelefamRed
 import com.telefam.forrum.ui.theme.ThemeMode
+import com.telefam.forrum.ui.theme.buildDarkHueInvertColorFilter
 import kotlinx.coroutines.delay
 import java.security.KeyPair
 import java.util.concurrent.Executors
@@ -535,9 +547,11 @@ private fun QrCameraScanner(onCodeDetected: (String) -> Unit) {
 @Composable
 fun ChatsSettingsScreen(
     themeMode: ThemeMode,
+    chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
     notificationPreferences: NotificationPreferences,
     isSigningOut: Boolean,
     onSelectThemeMode: (ThemeMode) -> Unit,
+    onSelectChatTheme: (ChatThemeId) -> Unit = {},
     onUpdateNotificationPreferences: (NotificationPreferences) -> Unit,
     onBack: () -> Unit,
     onOpenPinBackup: () -> Unit,
@@ -559,6 +573,8 @@ fun ChatsSettingsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 680.dp)
+                .align(Alignment.CenterHorizontally)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -574,11 +590,21 @@ fun ChatsSettingsScreen(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 680.dp)
+                .align(Alignment.CenterHorizontally)
+        ) {
             item {
                 ThemeSwitcherRow(
                     selectedMode = themeMode,
                     onSelectMode = onSelectThemeMode
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+                ChatThemePickerSection(
+                    selectedTheme = chatTheme,
+                    onSelectTheme = onSelectChatTheme
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
                 SettingsRow(icon = LucideIcons.KeyRound, title = "Backup PIN", badge = null, onClick = onOpenPinBackup)
@@ -734,6 +760,165 @@ private fun ThemeSwitcherRow(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChatThemePickerSection(
+    selectedTheme: ChatThemeId,
+    onSelectTheme: (ChatThemeId) -> Unit
+) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val invertColorFilter = remember { buildDarkHueInvertColorFilter().asComposeColorFilter() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Icon(
+                imageVector = LucideIcons.Palette,
+                contentDescription = null,
+                tint = selectedTheme.colors(isDark).accent,
+                modifier = Modifier.size(22.dp)
+            )
+            Text(
+                text = "Chat Theme",
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val columns = if (maxWidth >= 560.dp) 4 else 2
+            val rows = ChatThemeId.entries.chunked(columns)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                rows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        rowItems.forEach { theme ->
+                            ChatThemeSwatchCard(
+                                theme = theme,
+                                isDark = isDark,
+                                selected = theme == selectedTheme,
+                                darkHueInvertFilter = invertColorFilter,
+                                onClick = { onSelectTheme(theme) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(columns - rowItems.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatThemeSwatchCard(
+    theme: ChatThemeId,
+    isDark: Boolean,
+    selected: Boolean,
+    darkHueInvertFilter: androidx.compose.ui.graphics.ColorFilter,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = theme.colors(isDark)
+    val shape = RoundedCornerShape(16.dp)
+    val borderColor = if (selected) palette.accent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val borderWidth = if (selected) 2.5.dp else 1.dp
+
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .border(borderWidth, borderColor, shape)
+            .background(MaterialTheme.colorScheme.surface)
+            .clickable(onClick = onClick)
+            .testTag("chat_theme_${theme.storageKey}"),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1.18f)
+                .clip(RoundedCornerShape(topStart = 15.dp, topEnd = 15.dp))
+                .background(if (isDark) Color.Black else Color.White)
+        ) {
+            Image(
+                painter = painterResource(id = theme.drawableRes(isDark)),
+                contentDescription = theme.label,
+                contentScale = ContentScale.Crop,
+                colorFilter = if (theme.needsDarkHueInvert(isDark)) darkHueInvertFilter else null,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Mini bubble preview mirroring live scroll-reactive gradient
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Start)
+                        .fillMaxWidth(0.56f)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(7.dp, 7.dp, 7.dp, 2.dp))
+                        .background(palette.incomingSurface)
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .fillMaxWidth(0.64f)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(7.dp, 7.dp, 2.dp, 7.dp))
+                        .background(Brush.verticalGradient(listOf(palette.scrollStops.first(), palette.scrollStops.last())))
+                )
+            }
+            if (selected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(palette.accent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = LucideIcons.Check,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 34.dp)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = theme.label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                ),
+                color = if (selected) palette.accent else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
         }
     }
 }

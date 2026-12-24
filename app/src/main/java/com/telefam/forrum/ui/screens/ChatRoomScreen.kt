@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -61,7 +62,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -92,6 +92,8 @@ import com.telefam.forrum.ui.components.KlipdropPickerSheet
 import com.telefam.forrum.ui.components.SafetyNumberDialog
 import com.telefam.forrum.ui.components.rememberAnimatedImageLoader
 import com.telefam.forrum.ui.icons.LucideIcons
+import com.telefam.forrum.ui.theme.ChatThemeColors
+import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.TelefamRed
 import kotlinx.coroutines.launch
 import java.io.File
@@ -99,25 +101,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BubblePink = Color(0xFFFF4D8D)
-private val BubbleMagenta = Color(0xFFD936A8)
-private val BubbleViolet = Color(0xFF7B42F6)
-private val BubbleBlue = Color(0xFF2D7FF9)
-
-private fun scrollReactiveBubbleColor(fraction: Float): Color {
-    val t = fraction.coerceIn(0f, 1f)
-    return when {
-        t < 0.33f -> lerp(BubblePink, BubbleMagenta, t / 0.33f)
-        t < 0.66f -> lerp(BubbleMagenta, BubbleViolet, (t - 0.33f) / 0.33f)
-        else -> lerp(BubbleViolet, BubbleBlue, (t - 0.66f) / 0.34f)
-    }
-}
-
 @Composable
 fun ChatRoomScreen(
     conversation: ChatConversationEntity,
     messages: List<ChatMessageEntity>,
     isPeerTyping: Boolean,
+    chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
     klipdrop: KlipdropRepository,
     voiceController: VoiceAudioController,
     onBack: () -> Unit,
@@ -140,6 +129,7 @@ fun ChatRoomScreen(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val themeColors = remember(chatTheme, isDark) { chatTheme.colors(isDark) }
     val imageLoader = rememberAnimatedImageLoader()
 
     // Strict FLAG_SECURE screenshot & screen-recording prevention while inside E2EE chat room
@@ -201,7 +191,10 @@ fun ChatRoomScreen(
             .fillMaxSize()
             .onGloballyPositioned { viewportHeightPx = it.size.height.toFloat().coerceAtLeast(1f) }
     ) {
-        ChatBackgroundLayer(modifier = Modifier.fillMaxSize())
+        ChatBackgroundLayer(
+            modifier = Modifier.fillMaxSize(),
+            chatTheme = chatTheme
+        )
 
         Column(
             modifier = Modifier
@@ -210,10 +203,12 @@ fun ChatRoomScreen(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            // Floating capsule top bar (Reference Image 2)
+            // Floating capsule top bar (centered on tablets)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .widthIn(max = 840.dp)
+                    .align(Alignment.CenterHorizontally)
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -380,35 +375,44 @@ fun ChatRoomScreen(
                         }
                     }
                 } else {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = 840.dp)
+                            .align(Alignment.Center)
                     ) {
-                        items(messages, key = { it.clientMessageId }) { msg ->
-                            ChatMessageBubble(
-                                msg = msg,
-                                viewportHeightPx = viewportHeightPx,
-                                isDark = isDark,
-                                imageLoader = imageLoader,
-                                isPlaying = playingMessageId == msg.clientMessageId,
-                                onTogglePlay = {
-                                    val path = msg.localMediaPath ?: return@ChatMessageBubble
-                                    voiceController.togglePlayback(
-                                        messageId = msg.clientMessageId,
-                                        file = File(path),
-                                        onCompleted = {
-                                            if (msg.isViewOnce && !msg.isOutgoing && !msg.viewOnceConsumed) {
-                                                onConsumeViewOnce(msg)
-                                            }
-                                        },
-                                        onStateChanged = { playingMessageId = it }
-                                    )
-                                },
-                                onReply = { replyTarget = msg },
-                                onRetry = { onRetryMessage(msg) }
-                            )
+                        val bubbleMaxWidth = if (maxWidth >= 600.dp) 340.dp else 285.dp
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(messages, key = { it.clientMessageId }) { msg ->
+                                ChatMessageBubble(
+                                    msg = msg,
+                                    viewportHeightPx = viewportHeightPx,
+                                    themeColors = themeColors,
+                                    bubbleMaxWidth = bubbleMaxWidth,
+                                    imageLoader = imageLoader,
+                                    isPlaying = playingMessageId == msg.clientMessageId,
+                                    onTogglePlay = {
+                                        val path = msg.localMediaPath ?: return@ChatMessageBubble
+                                        voiceController.togglePlayback(
+                                            messageId = msg.clientMessageId,
+                                            file = File(path),
+                                            onCompleted = {
+                                                if (msg.isViewOnce && !msg.isOutgoing && !msg.viewOnceConsumed) {
+                                                    onConsumeViewOnce(msg)
+                                                }
+                                            },
+                                            onStateChanged = { playingMessageId = it }
+                                        )
+                                    },
+                                    onReply = { replyTarget = msg },
+                                    onRetry = { onRetryMessage(msg) }
+                                )
+                            }
                         }
                     }
 
@@ -440,13 +444,15 @@ fun ChatRoomScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .widthIn(max = 840.dp)
+                            .align(Alignment.CenterHorizontally)
                             .padding(horizontal = 12.dp, vertical = 4.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(LucideIcons.Reply, contentDescription = null, tint = TelefamRed, modifier = Modifier.size(16.dp))
+                        Icon(LucideIcons.Reply, contentDescription = null, tint = themeColors.accent, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = rt.bodyText.ifBlank { rt.contentKind.uppercase() },
@@ -533,7 +539,7 @@ fun ChatRoomScreen(
                     }
                     Surface(
                         shape = CircleShape,
-                        color = TelefamRed,
+                        color = themeColors.accent,
                         modifier = Modifier.size(48.dp)
                     ) {
                         IconButton(onClick = {
@@ -549,6 +555,8 @@ fun ChatRoomScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .widthIn(max = 840.dp)
+                        .align(Alignment.CenterHorizontally)
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -569,7 +577,7 @@ fun ChatRoomScreen(
                             }
                             Box(modifier = Modifier.weight(1f).padding(vertical = 10.dp)) {
                                 if (draftText.isEmpty()) {
-                                    Text(if (isRecording) "Recording…" else "Message", color = if (isRecording) TelefamRed else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
+                                    Text(if (isRecording) "Recording…" else "Message", color = if (isRecording) themeColors.accent else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp)
                                 }
                                 BasicTextField(
                                     value = draftText,
@@ -578,7 +586,7 @@ fun ChatRoomScreen(
                                         onTypingChanged(it.isNotBlank())
                                     },
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                                    cursorBrush = SolidColor(TelefamRed),
+                                    cursorBrush = SolidColor(themeColors.accent),
                                     maxLines = 4,
                                     modifier = Modifier.fillMaxWidth().testTag("chat_message_input")
                                 )
@@ -599,7 +607,7 @@ fun ChatRoomScreen(
                     if (draftText.isNotBlank()) {
                         Surface(
                             shape = CircleShape,
-                            color = TelefamRed,
+                            color = themeColors.accent,
                             modifier = Modifier.size(48.dp)
                         ) {
                             IconButton(
@@ -688,7 +696,8 @@ fun ChatRoomScreen(
 private fun ChatMessageBubble(
     msg: ChatMessageEntity,
     viewportHeightPx: Float,
-    isDark: Boolean,
+    themeColors: ChatThemeColors,
+    bubbleMaxWidth: androidx.compose.ui.unit.Dp,
     imageLoader: coil.ImageLoader,
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
@@ -696,8 +705,8 @@ private fun ChatMessageBubble(
     onRetry: () -> Unit
 ) {
     var bubbleYFraction by remember { mutableFloatStateOf(0.5f) }
-    val topColor = scrollReactiveBubbleColor(bubbleYFraction)
-    val bottomColor = scrollReactiveBubbleColor((bubbleYFraction + 0.14f).coerceAtMost(1f))
+    val topColor = themeColors.scrollColor(bubbleYFraction)
+    val bottomColor = themeColors.scrollColor((bubbleYFraction + 0.14f).coerceAtMost(1f))
     val timeStr = remember(msg.timestampEpochMs) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.timestampEpochMs))
     }
@@ -735,12 +744,12 @@ private fun ChatMessageBubble(
             val bubbleMod = if (msg.isOutgoing) {
                 Modifier.background(Brush.verticalGradient(listOf(topColor, bottomColor)), RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
             } else {
-                Modifier.background(if (isDark) Color(0xFF1F1F26) else Color.White, RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp))
+                Modifier.background(themeColors.incomingSurface, RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp))
             }
-            val textColor = if (msg.isOutgoing) Color.White else if (isDark) Color(0xFFF5F5F7) else Color(0xFF141418)
+            val textColor = if (msg.isOutgoing) themeColors.outgoingText else themeColors.incomingText
             Column(
                 modifier = Modifier
-                    .widthIn(max = 285.dp)
+                    .widthIn(max = bubbleMaxWidth)
                     .then(bubbleMod)
                     .pointerInput(msg.clientMessageId) {
                         detectTapGestures(onLongPress = { onReply() })
