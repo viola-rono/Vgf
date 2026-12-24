@@ -8,6 +8,7 @@ plugins {
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
+  ndkVersion = "27.2.12479018"
 
   defaultConfig {
     applicationId = "com.telefam.forrum.app"
@@ -87,6 +88,10 @@ android {
   packaging {
     jniLibs {
       excludes += "**/libsignal_jni_testing.so"
+    }
+    resources {
+      excludes += "**/*.dylib"
+      excludes += "**/*.dll"
     }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
