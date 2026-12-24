@@ -1,5 +1,36 @@
 -- Telefam Migration 009: End-to-End Encrypted Chats, PQXDH Device PreKeys, PIN Backups & QR Linking
--- All tables enforce PostgreSQL Row-Level Security (RLS) with FORCE ROW LEVEL SECURITY.
+-- All tables enforce PostgreSQL Row-Level Security with FORCE ROW LEVEL SECURITY.
+
+-- Some early deployments used a different chat schema. Preserve those tables
+-- rather than dropping them, but only archive them automatically when empty;
+-- non-empty legacy data requires an explicit data migration.
+DO $$
+BEGIN
+    IF to_regclass('public.chat_conversations') IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'chat_conversations' AND column_name = 'id'
+       ) THEN
+        IF (SELECT COUNT(*) FROM chat_conversations) = 0 THEN
+            ALTER TABLE chat_conversations RENAME TO chat_conversations_legacy_20261224;
+        ELSE
+            RAISE EXCEPTION 'legacy chat_conversations contains data; migrate before applying migration 009';
+        END IF;
+    END IF;
+
+    IF to_regclass('public.chat_messages') IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = 'chat_messages' AND column_name = 'id'
+       ) THEN
+        IF (SELECT COUNT(*) FROM chat_messages) = 0 THEN
+            ALTER TABLE chat_messages RENAME TO chat_messages_legacy_20261224;
+        ELSE
+            RAISE EXCEPTION 'legacy chat_messages contains data; migrate before applying migration 009';
+        END IF;
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS user_devices (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
