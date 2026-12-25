@@ -189,6 +189,14 @@ fun TelefamApp(
                     onConsumeViewOnce = viewModel::consumeViewOnce,
                     onRetryChatMessage = viewModel::retryChatMessage,
                     onSetShowChatsSettings = viewModel::setShowChatsSettings,
+                    onSetShowChatPrivacy = viewModel::setShowChatPrivacyScreen,
+                    onSetShowMessageRequests = viewModel::setShowMessageRequestsScreen,
+                    onUpdateChatPrivacy = viewModel::updateChatPrivacySettings,
+                    onRefreshMessageRequests = { viewModel.refreshMessageRequests(isPullToRefresh = true) },
+                    onAcceptMessageRequest = viewModel::acceptMessageRequest,
+                    onDeleteMessageRequest = viewModel::deleteMessageRequest,
+                    onBlockMessageRequest = viewModel::blockMessageRequest,
+                    onOpenMessageRequestProfile = viewModel::openMessageRequestPeerProfile,
                     onSetShowPinBackupDialog = viewModel::setShowPinBackupDialog,
                     onSetShowLinkedDevicesSheet = viewModel::setShowLinkedDevicesSheet,
                     onSaveBackupPin = viewModel::saveBackupPin,
@@ -208,7 +216,16 @@ fun TelefamApp(
                     onSelectChatTheme = viewModel::setChatTheme,
                     onUpdateNotificationPreferences = viewModel::updateNotificationPreferences,
                     onNotificationPermissionResult = viewModel::onNotificationPermissionResult,
-                    onSignOut = viewModel::signOut
+                    onSignOut = viewModel::signOut,
+                    onOpenStoryCreator = viewModel::openStoryCreator,
+                    onCloseStoryCreator = viewModel::closeStoryCreator,
+                    onOpenStoryViewer = viewModel::openStoryViewer,
+                    onCloseStoryViewer = viewModel::closeStoryViewer,
+                    onRefreshStories = viewModel::refreshStories,
+                    storyRepository = viewModel.storyRepository,
+                    onSubmitStory = viewModel::submitStory,
+                    onReplyToStoryInInbox = viewModel::replyToStoryInInbox,
+                    onBlockStoryUser = viewModel::blockStoryUser
                 )
             }
         }

@@ -73,14 +73,17 @@ import com.telefam.forrum.data.profile.ReportReason
 import com.telefam.forrum.data.profile.SocialListType
 import com.telefam.forrum.data.chat.ChatConversationEntity
 import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.ChatPrivacySettings
 import com.telefam.forrum.data.chat.KlipdropItem
 import com.telefam.forrum.data.chat.KlipdropRepository
 import com.telefam.forrum.data.chat.SafetyNumberInfo
 import com.telefam.forrum.data.chat.VoiceAudioController
 import com.telefam.forrum.data.push.NotificationPreferences
 import com.telefam.forrum.data.push.TelefamNotificationManager
+import com.telefam.forrum.ui.components.ChatPrivacyScreen
 import com.telefam.forrum.ui.components.ChatsSettingsScreen
 import com.telefam.forrum.ui.components.LinkedDevicesSheet
+import com.telefam.forrum.ui.components.MessageRequestsScreen
 import com.telefam.forrum.ui.components.OfflineStatusBanner
 import com.telefam.forrum.ui.components.PinBackupDialog
 import com.telefam.forrum.ui.components.PinRestorePromptScreen
@@ -166,6 +169,14 @@ fun HomeScreen(
     onConsumeViewOnce: (ChatMessageEntity) -> Unit = {},
     onRetryChatMessage: (ChatMessageEntity) -> Unit = {},
     onSetShowChatsSettings: (Boolean) -> Unit = {},
+    onSetShowChatPrivacy: (Boolean) -> Unit = {},
+    onSetShowMessageRequests: (Boolean) -> Unit = {},
+    onUpdateChatPrivacy: (ChatPrivacySettings) -> Unit = {},
+    onRefreshMessageRequests: () -> Unit = {},
+    onAcceptMessageRequest: (ChatConversationEntity) -> Unit = {},
+    onDeleteMessageRequest: (ChatConversationEntity) -> Unit = {},
+    onBlockMessageRequest: (ChatConversationEntity) -> Unit = {},
+    onOpenMessageRequestProfile: (ChatConversationEntity) -> Unit = {},
     onSetShowPinBackupDialog: (Boolean) -> Unit = {},
     onSetShowLinkedDevicesSheet: (Boolean) -> Unit = {},
     onSaveBackupPin: (String) -> Unit = {},
@@ -180,6 +191,25 @@ fun HomeScreen(
     onUpdateNotificationPreferences: (NotificationPreferences) -> Unit = {},
     onNotificationPermissionResult: (Boolean) -> Unit = {},
     onSignOut: () -> Unit = {},
+    onOpenStoryCreator: () -> Unit = {},
+    onCloseStoryCreator: () -> Unit = {},
+    onOpenStoryViewer: (com.telefam.forrum.data.stories.StoryGroupModel) -> Unit = {},
+    onCloseStoryViewer: () -> Unit = {},
+    onRefreshStories: () -> Unit = {},
+    storyRepository: com.telefam.forrum.data.stories.StoryRepository? = null,
+    onSubmitStory: (
+        slides: List<com.telefam.forrum.data.stories.StoryDraftSlide>,
+        visibility: com.telefam.forrum.data.stories.StoryVisibility,
+        expiresHours: Int,
+        aiLabeled: Boolean,
+        locationLabel: String?,
+        linkUrl: String?,
+        linkLabel: String?,
+        musicTrack: com.telefam.forrum.data.stories.StoryMusicTrack?,
+        customAudienceIds: List<String>
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+    onReplyToStoryInInbox: (com.telefam.forrum.data.stories.StoryGroupModel, String, String) -> Unit = { _, _, _ -> },
+    onBlockStoryUser: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -315,6 +345,7 @@ fun HomeScreen(
                     ChatsListScreen(
                         conversations = uiState.conversations,
                         typingPeerIds = uiState.typingPeerIds,
+                        pendingRequestCount = uiState.pendingRequestCount,
                         isRefreshing = uiState.isChatsRefreshing,
                         isLoading = uiState.isChatsLoading,
                         onRefresh = onRefreshChats,
@@ -348,11 +379,36 @@ fun HomeScreen(
                             }
                         }
 
-                        ComingSoonView(
-                            title = title,
-                            icon = icon,
-                            isDark = isDark
-                        )
+                        if (headerDest == null && tab == MainTab.HOME) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                val ownerAvatarImageBitmap = remember(uiState.profileAvatarBitmap) {
+                                    uiState.profileAvatarBitmap?.asImageBitmap()
+                                }
+                                com.telefam.forrum.ui.stories.StoryCardsRail(
+                                    stories = uiState.stories,
+                                    ownerAvatarBitmap = ownerAvatarImageBitmap,
+                                    ownerAvatarUrl = uiState.ownerAvatarUrl,
+                                    uploadState = uiState.storyUploadState,
+                                    onCreateStory = onOpenStoryCreator,
+                                    onOpenStory = onOpenStoryViewer,
+                                    onRetryUpload = onOpenStoryCreator
+                                )
+                                HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    ComingSoonView(
+                                        title = title,
+                                        icon = icon,
+                                        isDark = isDark
+                                    )
+                                }
+                            }
+                        } else {
+                            ComingSoonView(
+                                title = title,
+                                icon = icon,
+                                isDark = isDark
+                            )
+                        }
                     }
                 }
             }
@@ -449,26 +505,56 @@ fun HomeScreen(
                 onFetchSafetyNumber = onFetchChatSafetyNumber,
                 onConsumeViewOnce = onConsumeViewOnce,
                 onRetryMessage = onRetryChatMessage,
+                onFeedback = onShowTransientMessage,
                 onComingSoon = { onShowTransientMessage("Coming Soon") }
             )
         }
 
         // Chats Settings overlay
         if (uiState.showChatsSettings) {
-            BackHandler(enabled = !uiState.isSigningOut) { onSetShowChatsSettings(false) }
+            BackHandler(enabled = !uiState.isSigningOut && !uiState.showChatPrivacyScreen && !uiState.showMessageRequestsScreen) {
+                onSetShowChatsSettings(false)
+            }
             ChatsSettingsScreen(
                 themeMode = uiState.themeMode,
                 chatTheme = uiState.chatTheme,
+                pendingRequestCount = uiState.pendingRequestCount,
                 isSigningOut = uiState.isSigningOut,
                 notificationPreferences = uiState.notificationPreferences,
                 onUpdateNotificationPreferences = onUpdateNotificationPreferences,
                 onSelectThemeMode = onSelectThemeMode,
                 onSelectChatTheme = onSelectChatTheme,
                 onBack = { onSetShowChatsSettings(false) },
+                onOpenMessageRequests = { onSetShowMessageRequests(true) },
+                onOpenPrivacy = { onSetShowChatPrivacy(true) },
                 onOpenPinBackup = { onSetShowPinBackupDialog(true) },
                 onOpenLinkedDevices = { onSetShowLinkedDevicesSheet(true) },
                 onLogout = onSignOut,
                 onComingSoon = { onShowTransientMessage("Coming Soon") }
+            )
+        }
+
+        if (uiState.showChatPrivacyScreen) {
+            ChatPrivacyScreen(
+                settings = uiState.chatPrivacySettings,
+                isSaving = uiState.isSavingChatPrivacy,
+                onUpdate = onUpdateChatPrivacy,
+                onBack = { onSetShowChatPrivacy(false) }
+            )
+        }
+
+        if (uiState.showMessageRequestsScreen) {
+            MessageRequestsScreen(
+                requests = uiState.messageRequests,
+                isLoading = uiState.isMessageRequestsLoading,
+                isRefreshing = uiState.isMessageRequestsRefreshing,
+                busyConversationId = uiState.busyRequestConversationId,
+                onRefresh = onRefreshMessageRequests,
+                onAccept = onAcceptMessageRequest,
+                onDelete = onDeleteMessageRequest,
+                onBlock = onBlockMessageRequest,
+                onOpenProfile = onOpenMessageRequestProfile,
+                onBack = { onSetShowMessageRequests(false) }
             )
         }
 
@@ -500,6 +586,48 @@ fun HomeScreen(
                 onFeedback = onShowTransientMessage,
                 onDismiss = { onSetShowLinkedDevicesSheet(false) }
             )
+        }
+
+        if (uiState.showStoryCreator && klipdropRepository != null && storyRepository != null) {
+            com.telefam.forrum.ui.stories.StoryCreatorScreen(
+                klipdrop = klipdropRepository,
+                mutualFriends = uiState.storyMutualFriends,
+                onLoadMutualFriends = { storyRepository.refreshMutualFriends() },
+                onSearchMusic = { q -> storyRepository.searchMusic(q) },
+                onShare = onSubmitStory,
+                onFeedback = onShowTransientMessage,
+                onClose = onCloseStoryCreator
+            )
+        }
+
+        val viewerIndex = uiState.activeStoryViewerIndex
+        if (viewerIndex != null && storyRepository != null) {
+            val rankedGroups = remember(uiState.stories) {
+                com.telefam.forrum.data.stories.StoryFeedRanker.rankForHome(uiState.stories, includeSeen = false)
+            }
+            if (rankedGroups.isNotEmpty()) {
+                com.telefam.forrum.ui.stories.StoryViewerScreen(
+                    storyGroups = rankedGroups,
+                    initialGroupIndex = viewerIndex,
+                    ownerAvatarUrl = null,
+                    mutualFriends = uiState.storyMutualFriends,
+                    decodeOverlays = storyRepository::decodeOverlays,
+                    onMarkViewed = { itemId -> storyRepository.markViewed(itemId) },
+                    onToggleLike = { itemId -> storyRepository.toggleLike(itemId).map { it.liked } },
+                    onListViewers = storyRepository::listViewers,
+                    onListLikers = storyRepository::listLikers,
+                    onReplyToInbox = onReplyToStoryInInbox,
+                    onUpdatePrivacy = storyRepository::updatePrivacy,
+                    onDeleteStory = storyRepository::deleteStory,
+                    onMuteUser = { uid -> storyRepository.muteUser(uid, muted = true) },
+                    onBlockUser = onBlockStoryUser,
+                    onReportItem = { itemId, reason -> storyRepository.reportItem(itemId, reason, "") },
+                    onFeedback = onShowTransientMessage,
+                    onClose = onCloseStoryViewer
+                )
+            } else {
+                LaunchedEffect(Unit) { onCloseStoryViewer() }
+            }
         }
 
         // Minimal transient feedback pill ("Copied", "Coming Soon", "Blocked", etc.)

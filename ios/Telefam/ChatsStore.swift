@@ -36,6 +36,55 @@ struct KlipdropSearchDTO: Codable {
     let items: [KlipdropItemDTO]
 }
 
+enum ChatPrivacyToggleOption: String, Codable, CaseIterable, Identifiable {
+    case anyone = "ANYONE"
+    case noOne = "NO_ONE"
+    var id: String { rawValue }
+    var isEnabled: Bool { self == .anyone }
+    static func fromBool(_ value: Bool) -> ChatPrivacyToggleOption { value ? .anyone : .noOne }
+}
+
+enum WhoCanMessageOptionIOS: String, Codable, CaseIterable, Identifiable {
+    case anyone = "ANYONE"
+    case friends = "FRIENDS"
+    case nobody = "NOBODY"
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .anyone: return "Anyone"
+        case .friends: return "Friends"
+        case .nobody: return "Nobody"
+        }
+    }
+}
+
+struct ChatPrivacySettingsIOS: Codable, Equatable {
+    var readReceipts: ChatPrivacyToggleOption = .anyone
+    var deliveryStatus: ChatPrivacyToggleOption = .anyone
+    var typingIndicators: ChatPrivacyToggleOption = .anyone
+    var whoCanScreenshot: ChatPrivacyToggleOption = .anyone
+    var whoCanShareChats: ChatPrivacyToggleOption = .anyone
+    var whoCanSaveMedia: ChatPrivacyToggleOption = .anyone
+    var whoCanCopyMessage: ChatPrivacyToggleOption = .anyone
+    var onlineIndicators: ChatPrivacyToggleOption = .anyone
+    var lastSeen: ChatPrivacyToggleOption = .anyone
+    var whoCanMessage: WhoCanMessageOptionIOS = .anyone
+}
+
+struct EffectiveChatPrivacyIOS: Codable, Equatable {
+    var showReadReceipts: Bool = true
+    var showDeliveryStatus: Bool = true
+    var showTyping: Bool = true
+    var canScreenshot: Bool = true
+    var canShareChats: Bool = true
+    var canSaveMedia: Bool = true
+    var canCopyMessage: Bool = true
+    var showOnline: Bool = true
+    var showLastSeen: Bool = true
+
+    static let allAllowed = EffectiveChatPrivacyIOS()
+}
+
 struct ChatConversationItem: Identifiable, Codable, Equatable {
     let conversationId: String
     let peerUserId: String
@@ -56,6 +105,11 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
     var lastMessageIsViewOnce: Bool
     var lastMessageTimestampMs: Int64
     var unreadCount: Int
+    var requestStatus: String = "ACCEPTED"
+    var requestedById: String? = nil
+    var peerLastReadAtEpochMs: Int64 = 0
+    var peerLastDeliveredAtEpochMs: Int64 = 0
+    var effectivePrivacy: EffectiveChatPrivacyIOS = .allAllowed
 
     var id: String { conversationId }
     var effectiveDisplayName: String {
@@ -68,6 +122,96 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
     var initialLetter: String {
         let base = effectiveDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         return String((base.first ?? peerUsername.first ?? "?")).uppercased()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationId, peerUserId, peerDisplayName, peerUsername
+        case peerAvatarUrl, peerNickname, isOnline, lastSeenEpochSec, isTyping
+        case isBlockedByViewer, isBlockedByPeer, isMuted, disappearingSeconds
+        case lastMessagePreview, lastMessageFromMe, lastMessageStatus
+        case lastMessageIsViewOnce, lastMessageTimestampMs, unreadCount
+        case requestStatus, requestedById, peerLastReadAtEpochMs
+        case peerLastDeliveredAtEpochMs, effectivePrivacy
+    }
+
+    init(
+        conversationId: String,
+        peerUserId: String,
+        peerDisplayName: String,
+        peerUsername: String,
+        peerAvatarUrl: String? = nil,
+        peerNickname: String? = nil,
+        isOnline: Bool = false,
+        lastSeenEpochSec: Int64? = nil,
+        isTyping: Bool = false,
+        isBlockedByViewer: Bool = false,
+        isBlockedByPeer: Bool = false,
+        isMuted: Bool = false,
+        disappearingSeconds: Int = 0,
+        lastMessagePreview: String = "",
+        lastMessageFromMe: Bool = false,
+        lastMessageStatus: ChatDeliveryStatus = .sent,
+        lastMessageIsViewOnce: Bool = false,
+        lastMessageTimestampMs: Int64 = 0,
+        unreadCount: Int = 0,
+        requestStatus: String = "ACCEPTED",
+        requestedById: String? = nil,
+        peerLastReadAtEpochMs: Int64 = 0,
+        peerLastDeliveredAtEpochMs: Int64 = 0,
+        effectivePrivacy: EffectiveChatPrivacyIOS = .allAllowed
+    ) {
+        self.conversationId = conversationId
+        self.peerUserId = peerUserId
+        self.peerDisplayName = peerDisplayName
+        self.peerUsername = peerUsername
+        self.peerAvatarUrl = peerAvatarUrl
+        self.peerNickname = peerNickname
+        self.isOnline = isOnline
+        self.lastSeenEpochSec = lastSeenEpochSec
+        self.isTyping = isTyping
+        self.isBlockedByViewer = isBlockedByViewer
+        self.isBlockedByPeer = isBlockedByPeer
+        self.isMuted = isMuted
+        self.disappearingSeconds = disappearingSeconds
+        self.lastMessagePreview = lastMessagePreview
+        self.lastMessageFromMe = lastMessageFromMe
+        self.lastMessageStatus = lastMessageStatus
+        self.lastMessageIsViewOnce = lastMessageIsViewOnce
+        self.lastMessageTimestampMs = lastMessageTimestampMs
+        self.unreadCount = unreadCount
+        self.requestStatus = requestStatus
+        self.requestedById = requestedById
+        self.peerLastReadAtEpochMs = peerLastReadAtEpochMs
+        self.peerLastDeliveredAtEpochMs = peerLastDeliveredAtEpochMs
+        self.effectivePrivacy = effectivePrivacy
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        peerUserId = try c.decode(String.self, forKey: .peerUserId)
+        peerDisplayName = try c.decode(String.self, forKey: .peerDisplayName)
+        peerUsername = try c.decode(String.self, forKey: .peerUsername)
+        peerAvatarUrl = try c.decodeIfPresent(String.self, forKey: .peerAvatarUrl)
+        peerNickname = try c.decodeIfPresent(String.self, forKey: .peerNickname)
+        isOnline = try c.decodeIfPresent(Bool.self, forKey: .isOnline) ?? false
+        lastSeenEpochSec = try c.decodeIfPresent(Int64.self, forKey: .lastSeenEpochSec)
+        isTyping = try c.decodeIfPresent(Bool.self, forKey: .isTyping) ?? false
+        isBlockedByViewer = try c.decodeIfPresent(Bool.self, forKey: .isBlockedByViewer) ?? false
+        isBlockedByPeer = try c.decodeIfPresent(Bool.self, forKey: .isBlockedByPeer) ?? false
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        disappearingSeconds = try c.decodeIfPresent(Int.self, forKey: .disappearingSeconds) ?? 0
+        lastMessagePreview = try c.decodeIfPresent(String.self, forKey: .lastMessagePreview) ?? ""
+        lastMessageFromMe = try c.decodeIfPresent(Bool.self, forKey: .lastMessageFromMe) ?? false
+        lastMessageStatus = try c.decodeIfPresent(ChatDeliveryStatus.self, forKey: .lastMessageStatus) ?? .sent
+        lastMessageIsViewOnce = try c.decodeIfPresent(Bool.self, forKey: .lastMessageIsViewOnce) ?? false
+        lastMessageTimestampMs = try c.decodeIfPresent(Int64.self, forKey: .lastMessageTimestampMs) ?? 0
+        unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
+        requestStatus = try c.decodeIfPresent(String.self, forKey: .requestStatus) ?? "ACCEPTED"
+        requestedById = try c.decodeIfPresent(String.self, forKey: .requestedById)
+        peerLastReadAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .peerLastReadAtEpochMs) ?? 0
+        peerLastDeliveredAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .peerLastDeliveredAtEpochMs) ?? 0
+        effectivePrivacy = try c.decodeIfPresent(EffectiveChatPrivacyIOS.self, forKey: .effectivePrivacy) ?? .allAllowed
     }
 }
 
@@ -265,11 +409,51 @@ final class VoiceNoteManager: NSObject, ObservableObject, AVAudioPlayerDelegate 
     }
 }
 
+// MARK: - Privacy Helpers
+
+enum MessageTickStateIOS {
+    case pending, failed, sent, delivered, read
+}
+
+enum ChatPrivacyIOSHelpers {
+    static func formatBadgeCount(_ count: Int) -> String? {
+        if count <= 0 { return nil }
+        return count > 99 ? "99+" : "\(count)"
+    }
+
+    static func resolveTickState(
+        status: ChatDeliveryStatus,
+        timestampMs: Int64,
+        peerLastReadAtMs: Int64,
+        peerLastDeliveredAtMs: Int64,
+        showReadReceipts: Bool,
+        showDeliveryStatus: Bool
+    ) -> MessageTickStateIOS {
+        switch status {
+        case .pending: return .pending
+        case .failed: return .failed
+        case .read, .viewOnceConsumed:
+            return showReadReceipts ? .read : (showDeliveryStatus ? .delivered : .sent)
+        case .delivered:
+            if showReadReceipts && peerLastReadAtMs > 0 && timestampMs <= peerLastReadAtMs { return .read }
+            return showDeliveryStatus ? .delivered : .sent
+        case .sent:
+            if showReadReceipts && peerLastReadAtMs > 0 && timestampMs <= peerLastReadAtMs { return .read }
+            if showDeliveryStatus && peerLastDeliveredAtMs > 0 && timestampMs <= peerLastDeliveredAtMs { return .delivered }
+            return .sent
+        }
+    }
+}
+
 // MARK: - Observable Chats Store (WebSocket + Offline Queue + Block Masking)
 
 @MainActor
 final class ChatsStore: ObservableObject {
     @Published var conversations: [ChatConversationItem] = []
+    @Published var messageRequests: [ChatConversationItem] = []
+    @Published var pendingRequestCount = 0
+    @Published var isLoadingRequests = false
+    @Published var privacySettings = ChatPrivacySettingsIOS()
     @Published var messagesByConvo: [String: [ChatMessageItem]] = [:]
     @Published var isSyncing = false
     @Published var hasPinBackup = false
@@ -286,14 +470,23 @@ final class ChatsStore: ObservableObject {
         self.authClient = authClient
         self.ownerUserId = ownerUserId
         loadCachedConversations()
+        loadCachedPrivacy()
         connectWebSocket()
-        Task { await refreshConversations() }
+        Task {
+            await refreshConversations()
+            await refreshPendingRequestCount()
+            await fetchPrivacySettings()
+        }
     }
 
     func detachAndWipe() {
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
         conversations = []
+        messageRequests = []
+        pendingRequestCount = 0
+        isLoadingRequests = false
+        privacySettings = ChatPrivacySettingsIOS()
         messagesByConvo = [:]
         tabBadgeHiddenUpTo = 0
         hasPinBackup = false
@@ -302,6 +495,7 @@ final class ChatsStore: ObservableObject {
     func wipeForLogout() {
         if !ownerUserId.isEmpty {
             UserDefaults.standard.removeObject(forKey: cacheKey())
+            UserDefaults.standard.removeObject(forKey: privacyCacheKey())
         }
         detachAndWipe()
         ownerUserId = ""
@@ -320,13 +514,167 @@ final class ChatsStore: ObservableObject {
         do {
             let (data, res) = try await URLSession.shared.data(for: req)
             guard let http = res as? HTTPURLResponse, http.statusCode == 200 else { return }
-            struct Wrapper: Codable { let items: [ChatConversationItem] }
+            struct Wrapper: Codable {
+                let items: [ChatConversationItem]
+                let pendingRequestCount: Int?
+            }
             if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
                 conversations = decoded.items
+                if let count = decoded.pendingRequestCount {
+                    pendingRequestCount = max(0, count)
+                }
                 saveCachedConversations()
             }
         } catch {
             // Preserve offline cache
+        }
+    }
+
+    func refreshPendingRequestCount() async {
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/requests/count"),
+              let req = client.authorizedRequest(url: url, method: "GET") else { return }
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, http.statusCode == 200 else { return }
+            struct CountRes: Codable { let count: Int }
+            if let decoded = try? JSONDecoder().decode(CountRes.self, from: data) {
+                pendingRequestCount = max(0, decoded.count)
+            }
+        } catch {
+            // Keep existing count
+        }
+    }
+
+    func refreshMessageRequests() async {
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/requests?limit=50&offset=0"),
+              let req = client.authorizedRequest(url: url, method: "GET") else { return }
+        isLoadingRequests = true
+        defer { isLoadingRequests = false }
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, http.statusCode == 200 else { return }
+            struct Wrapper: Codable { let items: [ChatConversationItem] }
+            if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
+                messageRequests = decoded.items
+                pendingRequestCount = decoded.items.count
+            }
+        } catch {
+            // Preserve cached list
+        }
+    }
+
+    func acceptMessageRequest(_ conversationId: String) async -> Bool {
+        let ok = await postRequestAction(conversationId: conversationId, action: "accept")
+        if ok {
+            messageRequests.removeAll { $0.conversationId == conversationId }
+            pendingRequestCount = max(0, messageRequests.count)
+            await refreshConversations()
+        }
+        return ok
+    }
+
+    func deleteMessageRequest(_ conversationId: String) async -> Bool {
+        let ok = await postRequestAction(conversationId: conversationId, action: "delete")
+        if ok {
+            messageRequests.removeAll { $0.conversationId == conversationId }
+            pendingRequestCount = max(0, messageRequests.count)
+        }
+        return ok
+    }
+
+    func blockMessageRequest(_ conversationId: String) async -> Bool {
+        let ok = await postRequestAction(conversationId: conversationId, action: "block")
+        if ok {
+            messageRequests.removeAll { $0.conversationId == conversationId }
+            pendingRequestCount = max(0, messageRequests.count)
+            await refreshConversations()
+        }
+        return ok
+    }
+
+    private func postRequestAction(conversationId: String, action: String) async -> Bool {
+        guard let client = authClient,
+              let encodedId = conversationId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(client.baseURLString)/v1/chats/requests/\(encodedId)/\(action)"),
+              let req = client.authorizedRequest(url: url, method: "POST") else { return false }
+        do {
+            let (_, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse else { return false }
+            return (200...299).contains(http.statusCode)
+        } catch {
+            return false
+        }
+    }
+
+    func fetchPrivacySettings() async {
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/privacy"),
+              let req = client.authorizedRequest(url: url, method: "GET") else { return }
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, http.statusCode == 200 else { return }
+            if let decoded = try? JSONDecoder().decode(ChatPrivacySettingsIOS.self, from: data) {
+                privacySettings = decoded
+                saveCachedPrivacy()
+            }
+        } catch {
+            // Keep cached privacy settings
+        }
+    }
+
+    func updatePrivacySettings(_ next: ChatPrivacySettingsIOS) async -> Bool {
+        let previous = privacySettings
+        privacySettings = next
+        saveCachedPrivacy()
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/privacy"),
+              var req = client.authorizedRequest(url: url, method: "PUT"),
+              let body = try? JSONEncoder().encode(next) else {
+            privacySettings = previous
+            saveCachedPrivacy()
+            return false
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                privacySettings = previous
+                saveCachedPrivacy()
+                return false
+            }
+            if let decoded = try? JSONDecoder().decode(ChatPrivacySettingsIOS.self, from: data) {
+                privacySettings = decoded
+                saveCachedPrivacy()
+            }
+            await refreshConversations()
+            return true
+        } catch {
+            // Preserve local choice when offline
+            return true
+        }
+    }
+
+    func ensureConversation(peerUserId: String) async -> String? {
+        if let existing = conversations.first(where: { $0.peerUserId == peerUserId }) {
+            return existing.conversationId
+        }
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/conversations"),
+              var req = client.authorizedRequest(url: url, method: "POST") else { return nil }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct ReqBody: Codable { let peerUserId: String }
+        struct RespBody: Codable { let conversationId: String }
+        req.httpBody = try? JSONEncoder().encode(ReqBody(peerUserId: peerUserId))
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(RespBody.self, from: data) else { return nil }
+            return decoded.conversationId
+        } catch {
+            return nil
         }
     }
 
@@ -410,14 +758,62 @@ final class ChatsStore: ObservableObject {
     private func listenSocket(_ task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             guard let self else { return }
-            if case .success = result {
-                Task { @MainActor in await self.refreshConversations() }
+            if case .success(let message) = result {
+                var rawText: String?
+                if case .string(let s) = message { rawText = s }
+                else if case .data(let d) = message { rawText = String(data: d, encoding: .utf8) }
+                Task { @MainActor in
+                    await self.handleSocketPayload(rawText)
+                }
                 self.listenSocket(task)
             }
         }
     }
 
+    private func handleSocketPayload(_ rawText: String?) async {
+        guard let rawText,
+              let data = rawText.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            await refreshConversations()
+            return
+        }
+        switch type {
+        case "message_request", "message_request_resolved":
+            if let count = json["pendingRequestCount"] as? Int {
+                pendingRequestCount = max(0, count)
+            }
+            await refreshMessageRequests()
+        case "request_accepted":
+            await refreshConversations()
+            await refreshPendingRequestCount()
+        case "read_receipt":
+            if let convId = json["conversationId"] as? String,
+               let ts = json["readUpToEpochMs"] as? Int64,
+               let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
+                conversations[idx].peerLastReadAtEpochMs = max(conversations[idx].peerLastReadAtEpochMs, ts)
+                saveCachedConversations()
+            }
+        case "delivery_receipt":
+            if let convId = json["conversationId"] as? String,
+               let ts = json["deliveredUpToEpochMs"] as? Int64,
+               let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
+                conversations[idx].peerLastDeliveredAtEpochMs = max(conversations[idx].peerLastDeliveredAtEpochMs, ts)
+                saveCachedConversations()
+            }
+        case "typing":
+            if let senderId = json["senderId"] as? String,
+               let isTyping = json["isTyping"] as? Bool,
+               let idx = conversations.firstIndex(where: { $0.peerUserId == senderId }) {
+                conversations[idx].isTyping = isTyping && conversations[idx].effectivePrivacy.showTyping
+            }
+        default:
+            await refreshConversations()
+        }
+    }
+
     private func cacheKey() -> String { "telefam_chats_\(ownerUserId)" }
+    private func privacyCacheKey() -> String { "telefam_chat_privacy_\(ownerUserId)" }
 
     private func saveCachedConversations() {
         if let data = try? JSONEncoder().encode(conversations) {
@@ -429,6 +825,19 @@ final class ChatsStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: cacheKey()),
            let decoded = try? JSONDecoder().decode([ChatConversationItem].self, from: data) {
             conversations = decoded
+        }
+    }
+
+    private func saveCachedPrivacy() {
+        if let data = try? JSONEncoder().encode(privacySettings) {
+            UserDefaults.standard.set(data, forKey: privacyCacheKey())
+        }
+    }
+
+    private func loadCachedPrivacy() {
+        if let data = UserDefaults.standard.data(forKey: privacyCacheKey()),
+           let decoded = try? JSONDecoder().decode(ChatPrivacySettingsIOS.self, from: data) {
+            privacySettings = decoded
         }
     }
 

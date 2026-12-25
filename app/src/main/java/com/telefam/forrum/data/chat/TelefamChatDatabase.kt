@@ -8,14 +8,19 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ChatConversationDao {
-    @Query("SELECT * FROM chat_conversations WHERE ownerUserId = :ownerUserId ORDER BY lastMessageTsEpochMs DESC")
+    @Query("SELECT * FROM chat_conversations WHERE ownerUserId = :ownerUserId AND NOT (requestStatus = 'PENDING' AND COALESCE(requestedById, '') != :ownerUserId) AND requestStatus != 'DECLINED' ORDER BY lastMessageTsEpochMs DESC")
     fun observeAll(ownerUserId: String): Flow<List<ChatConversationEntity>>
 
-    @Query("SELECT COALESCE(SUM(unreadCount), 0) FROM chat_conversations WHERE ownerUserId = :ownerUserId")
+    @Query("SELECT * FROM chat_conversations WHERE ownerUserId = :ownerUserId AND requestStatus = 'PENDING' AND COALESCE(requestedById, '') != :ownerUserId ORDER BY lastMessageTsEpochMs DESC")
+    fun observeIncomingRequests(ownerUserId: String): Flow<List<ChatConversationEntity>>
+
+    @Query("SELECT COALESCE(SUM(unreadCount), 0) FROM chat_conversations WHERE ownerUserId = :ownerUserId AND NOT (requestStatus = 'PENDING' AND COALESCE(requestedById, '') != :ownerUserId) AND requestStatus != 'DECLINED'")
     fun observeTotalUnread(ownerUserId: String): Flow<Int>
 
     @Query("SELECT * FROM chat_conversations WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId LIMIT 1")
@@ -41,6 +46,18 @@ interface ChatConversationDao {
 
     @Query("UPDATE chat_conversations SET isBlockedByViewer = :blocked, peerAvatarUrl = CASE WHEN :blocked THEN NULL ELSE peerAvatarUrl END WHERE peerUserId = :peerUserId AND ownerUserId = :ownerUserId")
     suspend fun setBlockedByViewer(ownerUserId: String, peerUserId: String, blocked: Boolean)
+
+    @Query("UPDATE chat_conversations SET requestStatus = :status WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun updateRequestStatus(ownerUserId: String, conversationId: String, status: String)
+
+    @Query("UPDATE chat_conversations SET peerLastReadAtEpochMs = MAX(peerLastReadAtEpochMs, :readUpToEpochMs), peerLastDeliveredAtEpochMs = MAX(peerLastDeliveredAtEpochMs, :readUpToEpochMs) WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun updatePeerReadTs(ownerUserId: String, conversationId: String, readUpToEpochMs: Long)
+
+    @Query("UPDATE chat_conversations SET peerLastDeliveredAtEpochMs = MAX(peerLastDeliveredAtEpochMs, :deliveredUpToEpochMs) WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun updatePeerDeliveredTs(ownerUserId: String, conversationId: String, deliveredUpToEpochMs: Long)
+
+    @Query("DELETE FROM chat_conversations WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun deleteById(ownerUserId: String, conversationId: String)
 
     @Query("DELETE FROM chat_conversations WHERE ownerUserId = :ownerUserId")
     suspend fun deleteForOwner(ownerUserId: String)
@@ -122,7 +139,7 @@ interface KlipdropCacheDao {
         ChatOutboxEntity::class,
         KlipdropCacheEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class TelefamChatDatabase : RoomDatabase() {
@@ -135,13 +152,32 @@ abstract class TelefamChatDatabase : RoomDatabase() {
         @Volatile
         private var instance: TelefamChatDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN requestStatus TEXT NOT NULL DEFAULT 'ACCEPTED'")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN requestedById TEXT")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN peerLastReadAtEpochMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN peerLastDeliveredAtEpochMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN showReadReceipts INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN showDeliveryStatus INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN showTyping INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN canScreenshot INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN canShareChats INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN canSaveMedia INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN canCopyMessage INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN showOnline INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN showLastSeen INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): TelefamChatDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     TelefamChatDatabase::class.java,
                     "telefam_e2ee_chats.db"
-                ).fallbackToDestructiveMigration(dropAllTables = false)
+                ).addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { instance = it }
             }

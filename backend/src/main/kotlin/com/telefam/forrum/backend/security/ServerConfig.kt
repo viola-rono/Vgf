@@ -28,8 +28,21 @@ data class ServerConfig(
     val apnsKeyId: String,
     val apnsTeamId: String,
     val apnsBundleId: String,
-    val apnsUseSandbox: Boolean
+    val apnsUseSandbox: Boolean,
+    val storyStorageDir: String = "/var/lib/telefam/stories",
+    val s3Endpoint: String = "",
+    val s3Region: String = "auto",
+    val s3Bucket: String = "",
+    val s3AccessKeyId: String = "",
+    val s3SecretAccessKey: String = "",
+    val openAiApiKey: String = "",
+    val ffmpegBinary: String = "ffmpeg",
+    val ffprobeBinary: String = "ffprobe"
 ) {
+    val isS3Configured: Boolean
+        get() = s3Endpoint.isNotBlank() && s3Bucket.isNotBlank() &&
+            s3AccessKeyId.isNotBlank() && s3SecretAccessKey.isNotBlank()
+
     companion object {
         fun fromEnv(env: Map<String, String> = System.getenv()): ServerConfig {
             val environment = env["ENVIRONMENT"]?.lowercase()?.trim() ?: "production"
@@ -90,7 +103,16 @@ data class ServerConfig(
                 apnsKeyId = env["APNS_KEY_ID"]?.trim().orEmpty(),
                 apnsTeamId = env["APNS_TEAM_ID"]?.trim().orEmpty(),
                 apnsBundleId = env["APNS_BUNDLE_ID"]?.trim().orEmpty().ifEmpty { "com.telefam.forrum.app" },
-                apnsUseSandbox = env["APNS_USE_SANDBOX"]?.equals("true", ignoreCase = true) == true
+                apnsUseSandbox = env["APNS_USE_SANDBOX"]?.equals("true", ignoreCase = true) == true,
+                storyStorageDir = env["STORY_STORAGE_DIR"]?.trim().orEmpty().ifEmpty { "/var/lib/telefam/stories" },
+                s3Endpoint = env["S3_ENDPOINT"]?.trim()?.trimEnd('/').orEmpty(),
+                s3Region = env["S3_REGION"]?.trim().orEmpty().ifEmpty { "auto" },
+                s3Bucket = env["S3_BUCKET"]?.trim().orEmpty(),
+                s3AccessKeyId = env["S3_ACCESS_KEY_ID"]?.trim().orEmpty(),
+                s3SecretAccessKey = env["S3_SECRET_ACCESS_KEY"]?.trim().orEmpty(),
+                openAiApiKey = env["OPENAI_API_KEY"]?.trim().orEmpty(),
+                ffmpegBinary = env["FFMPEG_BINARY"]?.trim().orEmpty().ifEmpty { "ffmpeg" },
+                ffprobeBinary = env["FFPROBE_BINARY"]?.trim().orEmpty().ifEmpty { "ffprobe" }
             )
         }
     }

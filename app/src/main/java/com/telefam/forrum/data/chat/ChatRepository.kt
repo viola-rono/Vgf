@@ -76,6 +76,9 @@ class ChatRepository(
     private val _typingPeerIds = MutableStateFlow<Set<String>>(emptySet())
     val typingPeerIds: StateFlow<Set<String>> = _typingPeerIds.asStateFlow()
 
+    private val _pendingRequestCount = MutableStateFlow(0)
+    val pendingRequestCount: StateFlow<Int> = _pendingRequestCount.asStateFlow()
+
     @Volatile
     private var keysRegisteredForUserId: String? = null
 
@@ -85,7 +88,7 @@ class ChatRepository(
                 val ownerId = sessionStore.currentSession()?.userId ?: return@collect
                 when (event) {
                     is ChatRealtimeEvent.IncomingEnvelope -> {
-                        handleIncomingEnvelope(
+                        val stored = handleIncomingEnvelope(
                             ownerId = ownerId,
                             conversationId = event.conversationId,
                             serverId = event.messageId,
@@ -101,6 +104,11 @@ class ChatRepository(
                             expiresAtEpochMs = null,
                             serverTsEpochMs = event.serverTsEpochMs
                         )
+                        if (stored != null && !stored.isOutgoing && !event.conversationId.startsWith("local_")) {
+                            runCatching {
+                                chatApi.markDelivered(event.conversationId, MarkDeliveredWireRequest(event.serverTsEpochMs))
+                            }
+                        }
                     }
                     is ChatRealtimeEvent.Typing -> {
                         _typingPeerIds.value = if (event.isTyping) {
@@ -112,8 +120,34 @@ class ChatRepository(
                     is ChatRealtimeEvent.ViewOnceConsumed -> {
                         db.messageDao().shredViewOnce(event.messageId)
                     }
+                    is ChatRealtimeEvent.MessageRequest -> {
+                        _pendingRequestCount.value = event.pendingRequestCount.coerceAtLeast(0)
+                        refreshMessageRequests(ownerId)
+                    }
+                    is ChatRealtimeEvent.MessageRequestResolved -> {
+                        _pendingRequestCount.value = event.pendingRequestCount.coerceAtLeast(0)
+                        when (event.action) {
+                            "accepted" -> db.conversationDao().updateRequestStatus(ownerId, event.conversationId, "ACCEPTED")
+                            "deleted", "blocked" -> db.conversationDao().deleteById(ownerId, event.conversationId)
+                        }
+                    }
+                    is ChatRealtimeEvent.RequestAccepted -> {
+                        db.conversationDao().updateRequestStatus(ownerId, event.conversationId, "ACCEPTED")
+                        refreshConversations(ownerId)
+                    }
+                    is ChatRealtimeEvent.ReadReceipt -> {
+                        if (event.readerId != ownerId && event.readUpToEpochMs > 0L) {
+                            db.conversationDao().updatePeerReadTs(ownerId, event.conversationId, event.readUpToEpochMs)
+                        }
+                    }
+                    is ChatRealtimeEvent.DeliveryReceipt -> {
+                        if (event.recipientId != ownerId && event.deliveredUpToEpochMs > 0L) {
+                            db.conversationDao().updatePeerDeliveredTs(ownerId, event.conversationId, event.deliveredUpToEpochMs)
+                        }
+                    }
                     ChatRealtimeEvent.Connected -> {
                         flushOutboxBlocking(ownerId)
+                        refreshPendingRequestCount()
                     }
                 }
             }
@@ -122,6 +156,9 @@ class ChatRepository(
 
     fun observeConversations(ownerUserId: String): Flow<List<ChatConversationEntity>> =
         db.conversationDao().observeAll(ownerUserId)
+
+    fun observeIncomingRequests(ownerUserId: String): Flow<List<ChatConversationEntity>> =
+        db.conversationDao().observeIncomingRequests(ownerUserId)
 
     fun observeTotalUnread(ownerUserId: String): Flow<Int> =
         db.conversationDao().observeTotalUnread(ownerUserId)
@@ -147,43 +184,166 @@ class ChatRepository(
         runCatching {
             val resp = chatApi.listConversations()
             if (!resp.isSuccessful) error("HTTP ${resp.code()}")
-            val items = resp.body()?.items.orEmpty()
+            val body = resp.body()
+            if (body != null) {
+                _pendingRequestCount.value = body.pendingRequestCount.coerceAtLeast(0)
+            }
+            val items = body?.items.orEmpty()
             val mapped = items.map { dto ->
                 val existing = db.conversationDao().getById(ownerUserId, dto.conversationId)
-                val defaultPreview = when {
-                    dto.lastMessageIsViewOnce -> "View once voice"
-                    dto.lastMessageContentKind == "gif" -> "GIF"
-                    dto.lastMessageContentKind == "sticker" -> "Sticker"
-                    dto.lastMessageContentKind == "clip" -> "Clip"
-                    dto.lastMessageContentKind == "voice" -> "Voice message"
-                    else -> existing?.lastMessagePreview.orEmpty()
-                }
-                ChatConversationEntity(
-                    conversationId = dto.conversationId,
-                    ownerUserId = ownerUserId,
-                    peerUserId = dto.peerUserId,
-                    peerDisplayName = dto.peerDisplayName,
-                    peerUsername = dto.peerUsername,
-                    peerAvatarUrl = if (dto.isBlockedByViewer || dto.isBlockedByPeer) null else dto.peerAvatarUrl,
-                    peerNickname = dto.peerNickname,
-                    peerOnline = dto.peerOnline,
-                    peerLastActiveAtEpochMs = dto.peerLastActiveAtEpochMs,
-                    isBlockedByViewer = dto.isBlockedByViewer,
-                    isBlockedByPeer = dto.isBlockedByPeer,
-                    isMuted = dto.isMuted,
-                    disappearingTtlSec = dto.disappearingTtlSec,
-                    unreadCount = dto.unreadCount,
-                    lastMessagePreview = existing?.lastMessagePreview?.takeIf { it.isNotBlank() && dto.lastMessageContentKind == "text" } ?: defaultPreview,
-                    lastMessageKind = dto.lastMessageContentKind ?: "text",
-                    lastMessageIsViewOnce = dto.lastMessageIsViewOnce,
-                    lastMessageIsOutgoing = dto.lastMessageSenderId == ownerUserId,
-                    lastMessageStatus = existing?.lastMessageStatus ?: MessageDeliveryState.SENT.wireValue,
-                    lastMessageTsEpochMs = dto.lastMessageAtEpochMs ?: existing?.lastMessageTsEpochMs ?: 0L
-                )
+                dto.toEntity(ownerUserId, existing)
             }
             db.conversationDao().upsertAll(mapped)
         }
     }
+
+    suspend fun refreshPendingRequestCount() = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.getPendingRequestCount()
+            if (resp.isSuccessful) {
+                resp.body()?.let { _pendingRequestCount.value = it.count.coerceAtLeast(0) }
+            }
+        }
+    }
+
+    suspend fun refreshMessageRequests(ownerUserId: String): Result<List<ChatConversationEntity>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.listMessageRequests()
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            val body = resp.body()
+            if (body != null) {
+                _pendingRequestCount.value = body.pendingRequestCount.coerceAtLeast(0)
+            }
+            val items = body?.items.orEmpty()
+            val mapped = items.map { dto ->
+                val existing = db.conversationDao().getById(ownerUserId, dto.conversationId)
+                dto.toEntity(ownerUserId, existing)
+            }
+            if (mapped.isNotEmpty()) db.conversationDao().upsertAll(mapped)
+            mapped
+        }
+    }
+
+    suspend fun acceptMessageRequest(ownerUserId: String, conversationId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.acceptMessageRequest(conversationId)
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            resp.body()?.let { _pendingRequestCount.value = it.count.coerceAtLeast(0) }
+            db.conversationDao().updateRequestStatus(ownerUserId, conversationId, "ACCEPTED")
+            refreshConversations(ownerUserId)
+            Unit
+        }
+    }
+
+    suspend fun deleteMessageRequest(ownerUserId: String, conversationId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.deleteMessageRequest(conversationId)
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            resp.body()?.let { _pendingRequestCount.value = it.count.coerceAtLeast(0) }
+            db.conversationDao().deleteById(ownerUserId, conversationId)
+        }
+    }
+
+    suspend fun blockMessageRequest(ownerUserId: String, conversationId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.blockMessageRequest(conversationId)
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            resp.body()?.let { _pendingRequestCount.value = it.count.coerceAtLeast(0) }
+            db.conversationDao().deleteById(ownerUserId, conversationId)
+        }
+    }
+
+    suspend fun fetchPrivacySettings(): Result<ChatPrivacySettings> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.getPrivacy()
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            val dto = resp.body() ?: error("Empty response")
+            dto.toDomain()
+        }
+    }
+
+    suspend fun updatePrivacySettings(settings: ChatPrivacySettings): Result<ChatPrivacySettings> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.updatePrivacy(settings.toWireDto())
+            if (!resp.isSuccessful) error("HTTP ${resp.code()}")
+            (resp.body() ?: error("Empty response")).toDomain()
+        }
+    }
+
+    private fun ConversationSummaryWireDto.toEntity(
+        ownerUserId: String,
+        existing: ChatConversationEntity?
+    ): ChatConversationEntity {
+        val defaultPreview = when {
+            lastMessageIsViewOnce -> "View once voice"
+            lastMessageContentKind == "gif" -> "GIF"
+            lastMessageContentKind == "sticker" -> "Sticker"
+            lastMessageContentKind == "clip" -> "Clip"
+            lastMessageContentKind == "voice" -> "Voice message"
+            else -> existing?.lastMessagePreview.orEmpty()
+        }
+        return ChatConversationEntity(
+            conversationId = conversationId,
+            ownerUserId = ownerUserId,
+            peerUserId = peerUserId,
+            peerDisplayName = peerDisplayName,
+            peerUsername = peerUsername,
+            peerAvatarUrl = if (isBlockedByViewer || isBlockedByPeer) null else peerAvatarUrl,
+            peerNickname = peerNickname,
+            peerOnline = effectivePrivacy.showOnline && peerOnline,
+            peerLastActiveAtEpochMs = if (effectivePrivacy.showLastSeen) peerLastActiveAtEpochMs else 0L,
+            isBlockedByViewer = isBlockedByViewer,
+            isBlockedByPeer = isBlockedByPeer,
+            isMuted = isMuted,
+            disappearingTtlSec = disappearingTtlSec,
+            unreadCount = unreadCount,
+            lastMessagePreview = existing?.lastMessagePreview?.takeIf { it.isNotBlank() && lastMessageContentKind == "text" } ?: defaultPreview,
+            lastMessageKind = lastMessageContentKind ?: "text",
+            lastMessageIsViewOnce = lastMessageIsViewOnce,
+            lastMessageIsOutgoing = lastMessageSenderId == ownerUserId,
+            lastMessageStatus = existing?.lastMessageStatus ?: MessageDeliveryState.SENT.wireValue,
+            lastMessageTsEpochMs = lastMessageAtEpochMs ?: existing?.lastMessageTsEpochMs ?: 0L,
+            requestStatus = requestStatus,
+            requestedById = requestedById,
+            peerLastReadAtEpochMs = if (effectivePrivacy.showReadReceipts) peerLastReadAtEpochMs else 0L,
+            peerLastDeliveredAtEpochMs = if (effectivePrivacy.showDeliveryStatus) peerLastDeliveredAtEpochMs else 0L,
+            showReadReceipts = effectivePrivacy.showReadReceipts,
+            showDeliveryStatus = effectivePrivacy.showDeliveryStatus,
+            showTyping = effectivePrivacy.showTyping,
+            canScreenshot = effectivePrivacy.canScreenshot,
+            canShareChats = effectivePrivacy.canShareChats,
+            canSaveMedia = effectivePrivacy.canSaveMedia,
+            canCopyMessage = effectivePrivacy.canCopyMessage,
+            showOnline = effectivePrivacy.showOnline,
+            showLastSeen = effectivePrivacy.showLastSeen
+        )
+    }
+
+    private fun ChatPrivacyWireDto.toDomain() = ChatPrivacySettings(
+        readReceipts = ChatPrivacyToggle.fromWire(readReceipts),
+        deliveryStatus = ChatPrivacyToggle.fromWire(deliveryStatus),
+        typingIndicators = ChatPrivacyToggle.fromWire(typingIndicators),
+        whoCanScreenshot = ChatPrivacyToggle.fromWire(whoCanScreenshot),
+        whoCanShareChats = ChatPrivacyToggle.fromWire(whoCanShareChats),
+        whoCanSaveMedia = ChatPrivacyToggle.fromWire(whoCanSaveMedia),
+        whoCanCopyMessage = ChatPrivacyToggle.fromWire(whoCanCopyMessage),
+        onlineIndicators = ChatPrivacyToggle.fromWire(onlineIndicators),
+        lastSeen = ChatPrivacyToggle.fromWire(lastSeen),
+        whoCanMessage = WhoCanMessageOption.fromWire(whoCanMessage)
+    )
+
+    private fun ChatPrivacySettings.toWireDto() = ChatPrivacyWireDto(
+        readReceipts = readReceipts.wireValue,
+        deliveryStatus = deliveryStatus.wireValue,
+        typingIndicators = typingIndicators.wireValue,
+        whoCanScreenshot = whoCanScreenshot.wireValue,
+        whoCanShareChats = whoCanShareChats.wireValue,
+        whoCanSaveMedia = whoCanSaveMedia.wireValue,
+        whoCanCopyMessage = whoCanCopyMessage.wireValue,
+        onlineIndicators = onlineIndicators.wireValue,
+        lastSeen = lastSeen.wireValue,
+        whoCanMessage = whoCanMessage.wireValue
+    )
 
     suspend fun openOrCreateConversation(
         ownerUserId: String,
@@ -686,6 +846,7 @@ class ChatRepository(
         voiceController.stopRecording(discard = true)
         voiceController.shredOwnerVoiceNotes(ownerUserId)
         _typingPeerIds.value = emptySet()
+        _pendingRequestCount.value = 0
         db.conversationDao().deleteForOwner(ownerUserId)
         db.messageDao().deleteForOwner(ownerUserId)
         db.outboxDao().deleteForOwner(ownerUserId)

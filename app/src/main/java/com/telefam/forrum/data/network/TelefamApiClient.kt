@@ -125,6 +125,15 @@ class TelefamApiClient(
             .create(com.telefam.forrum.data.push.TelefamPushApi::class.java)
     }
 
+    val storyApi: com.telefam.forrum.data.stories.TelefamStoryApi by lazy {
+        Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(buildBaseClient(includeAuthenticator = true))
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(com.telefam.forrum.data.stories.TelefamStoryApi::class.java)
+    }
+
     private fun buildBaseClient(includeAuthenticator: Boolean): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

@@ -34,6 +34,78 @@ enum class MessageDeliveryState(val wireValue: String) {
     }
 }
 
+enum class ChatPrivacyToggle(val wireValue: String) {
+    ANYONE("ANYONE"),
+    NO_ONE("NO_ONE");
+
+    val isEnabled: Boolean get() = this == ANYONE
+
+    companion object {
+        fun fromWire(raw: String?): ChatPrivacyToggle =
+            if (raw.equals("NO_ONE", ignoreCase = true)) NO_ONE else ANYONE
+
+        fun fromBoolean(enabled: Boolean): ChatPrivacyToggle =
+            if (enabled) ANYONE else NO_ONE
+    }
+}
+
+enum class WhoCanMessageOption(val wireValue: String, val label: String) {
+    ANYONE("ANYONE", "Anyone"),
+    FRIENDS("FRIENDS", "Friends"),
+    NOBODY("NOBODY", "Nobody");
+
+    companion object {
+        fun fromWire(raw: String?): WhoCanMessageOption =
+            entries.firstOrNull { it.wireValue.equals(raw, ignoreCase = true) } ?: ANYONE
+    }
+}
+
+data class ChatPrivacySettings(
+    val readReceipts: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val deliveryStatus: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val typingIndicators: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val whoCanScreenshot: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val whoCanShareChats: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val whoCanSaveMedia: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val whoCanCopyMessage: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val onlineIndicators: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val lastSeen: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
+    val whoCanMessage: WhoCanMessageOption = WhoCanMessageOption.ANYONE
+)
+
+enum class MessageTickState {
+    PENDING_OFFLINE,
+    FAILED,
+    SENT,
+    DELIVERED,
+    READ
+}
+
+object ChatPrivacyUiHelpers {
+    fun formatBadgeCount(count: Int): String? = when {
+        count <= 0 -> null
+        count > 99 -> "99+"
+        else -> count.toString()
+    }
+
+    fun resolveTickState(
+        deliveryState: String,
+        timestampEpochMs: Long,
+        peerLastReadAtEpochMs: Long,
+        peerLastDeliveredAtEpochMs: Long,
+        showReadReceipts: Boolean,
+        showDeliveryStatus: Boolean
+    ): MessageTickState = when (deliveryState) {
+        MessageDeliveryState.PENDING_OFFLINE.wireValue -> MessageTickState.PENDING_OFFLINE
+        MessageDeliveryState.FAILED.wireValue -> MessageTickState.FAILED
+        else -> when {
+            showReadReceipts && peerLastReadAtEpochMs > 0L && timestampEpochMs <= peerLastReadAtEpochMs -> MessageTickState.READ
+            showDeliveryStatus && peerLastDeliveredAtEpochMs > 0L && timestampEpochMs <= peerLastDeliveredAtEpochMs -> MessageTickState.DELIVERED
+            else -> MessageTickState.SENT
+        }
+    }
+}
+
 @Entity(tableName = "chat_conversations")
 data class ChatConversationEntity(
     @PrimaryKey val conversationId: String,
@@ -55,13 +127,29 @@ data class ChatConversationEntity(
     val lastMessageIsViewOnce: Boolean,
     val lastMessageIsOutgoing: Boolean,
     val lastMessageStatus: String,
-    val lastMessageTsEpochMs: Long
+    val lastMessageTsEpochMs: Long,
+    val requestStatus: String = "ACCEPTED",
+    val requestedById: String? = null,
+    val peerLastReadAtEpochMs: Long = 0L,
+    val peerLastDeliveredAtEpochMs: Long = 0L,
+    val showReadReceipts: Boolean = true,
+    val showDeliveryStatus: Boolean = true,
+    val showTyping: Boolean = true,
+    val canScreenshot: Boolean = true,
+    val canShareChats: Boolean = true,
+    val canSaveMedia: Boolean = true,
+    val canCopyMessage: Boolean = true,
+    val showOnline: Boolean = true,
+    val showLastSeen: Boolean = true
 ) {
     val effectiveDisplayName: String
         get() = peerNickname?.takeIf { it.isNotBlank() } ?: peerDisplayName.ifBlank { "@$peerUsername" }
 
     val isBlocked: Boolean
         get() = isBlockedByViewer || isBlockedByPeer
+
+    val isIncomingPendingRequest: Boolean
+        get() = requestStatus.equals("PENDING", ignoreCase = true) && requestedById != ownerUserId
 }
 
 @Entity(tableName = "chat_messages")
@@ -144,6 +232,11 @@ sealed interface ChatRealtimeEvent {
 
     data class Typing(val senderId: String, val isTyping: Boolean) : ChatRealtimeEvent
     data class ViewOnceConsumed(val messageId: String) : ChatRealtimeEvent
+    data class MessageRequest(val conversationId: String, val pendingRequestCount: Int) : ChatRealtimeEvent
+    data class MessageRequestResolved(val conversationId: String, val action: String, val pendingRequestCount: Int) : ChatRealtimeEvent
+    data class RequestAccepted(val conversationId: String, val peerUserId: String) : ChatRealtimeEvent
+    data class ReadReceipt(val conversationId: String, val readerId: String, val readUpToEpochMs: Long) : ChatRealtimeEvent
+    data class DeliveryReceipt(val conversationId: String, val recipientId: String, val deliveredUpToEpochMs: Long) : ChatRealtimeEvent
     data object Connected : ChatRealtimeEvent
 }
 

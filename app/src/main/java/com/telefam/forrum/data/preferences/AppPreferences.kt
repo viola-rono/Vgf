@@ -7,6 +7,9 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.telefam.forrum.data.chat.ChatPrivacySettings
+import com.telefam.forrum.data.chat.ChatPrivacyToggle
+import com.telefam.forrum.data.chat.WhoCanMessageOption
 import com.telefam.forrum.data.push.NotificationPreferences
 import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.ThemeMode
@@ -64,6 +67,37 @@ class AppPreferences(private val context: Context) {
         }
     }
 
+    fun getChatPrivacySettings(userId: String): Flow<ChatPrivacySettings> =
+        context.applicationContext.telefamPrefsDataStore.data.map { prefs ->
+            ChatPrivacySettings(
+                readReceipts = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_read_$userId")]),
+                deliveryStatus = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_deliv_$userId")]),
+                typingIndicators = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_typing_$userId")]),
+                whoCanScreenshot = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_shot_$userId")]),
+                whoCanShareChats = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_share_$userId")]),
+                whoCanSaveMedia = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_save_$userId")]),
+                whoCanCopyMessage = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_copy_$userId")]),
+                onlineIndicators = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_online_$userId")]),
+                lastSeen = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_lastseen_$userId")]),
+                whoCanMessage = WhoCanMessageOption.fromWire(prefs[stringPreferencesKey("priv_msg_$userId")])
+            )
+        }
+
+    suspend fun saveChatPrivacySettings(userId: String, value: ChatPrivacySettings) {
+        context.applicationContext.telefamPrefsDataStore.edit { prefs ->
+            prefs[stringPreferencesKey("priv_read_$userId")] = value.readReceipts.wireValue
+            prefs[stringPreferencesKey("priv_deliv_$userId")] = value.deliveryStatus.wireValue
+            prefs[stringPreferencesKey("priv_typing_$userId")] = value.typingIndicators.wireValue
+            prefs[stringPreferencesKey("priv_shot_$userId")] = value.whoCanScreenshot.wireValue
+            prefs[stringPreferencesKey("priv_share_$userId")] = value.whoCanShareChats.wireValue
+            prefs[stringPreferencesKey("priv_save_$userId")] = value.whoCanSaveMedia.wireValue
+            prefs[stringPreferencesKey("priv_copy_$userId")] = value.whoCanCopyMessage.wireValue
+            prefs[stringPreferencesKey("priv_online_$userId")] = value.onlineIndicators.wireValue
+            prefs[stringPreferencesKey("priv_lastseen_$userId")] = value.lastSeen.wireValue
+            prefs[stringPreferencesKey("priv_msg_$userId")] = value.whoCanMessage.wireValue
+        }
+    }
+
     suspend fun clearNotificationPreferences(userId: String) {
         context.applicationContext.telefamPrefsDataStore.edit { prefs ->
             prefs.remove(booleanPreferencesKey("notif_muted_$userId"))
@@ -71,6 +105,16 @@ class AppPreferences(private val context: Context) {
             prefs.remove(booleanPreferencesKey("notif_sound_$userId"))
             prefs.remove(booleanPreferencesKey("notif_vibrate_$userId"))
             prefs.remove(booleanPreferencesKey("notif_prompted_$userId"))
+            prefs.remove(stringPreferencesKey("priv_read_$userId"))
+            prefs.remove(stringPreferencesKey("priv_deliv_$userId"))
+            prefs.remove(stringPreferencesKey("priv_typing_$userId"))
+            prefs.remove(stringPreferencesKey("priv_shot_$userId"))
+            prefs.remove(stringPreferencesKey("priv_share_$userId"))
+            prefs.remove(stringPreferencesKey("priv_save_$userId"))
+            prefs.remove(stringPreferencesKey("priv_copy_$userId"))
+            prefs.remove(stringPreferencesKey("priv_online_$userId"))
+            prefs.remove(stringPreferencesKey("priv_lastseen_$userId"))
+            prefs.remove(stringPreferencesKey("priv_msg_$userId"))
         }
     }
 

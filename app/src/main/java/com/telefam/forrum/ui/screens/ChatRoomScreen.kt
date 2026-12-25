@@ -2,7 +2,13 @@ package com.telefam.forrum.ui.screens
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -67,9 +73,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -79,10 +87,11 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.telefam.forrum.data.chat.ChatConversationEntity
 import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.ChatPrivacyUiHelpers
 import com.telefam.forrum.data.chat.KlipdropItem
 import com.telefam.forrum.data.chat.KlipdropRepository
 import com.telefam.forrum.data.chat.MessageContentKind
-import com.telefam.forrum.data.chat.MessageDeliveryState
+import com.telefam.forrum.data.chat.MessageTickState
 import com.telefam.forrum.data.chat.SafetyNumberInfo
 import com.telefam.forrum.data.chat.VoiceAudioController
 import com.telefam.forrum.ui.components.ChatBackgroundLayer
@@ -95,8 +104,12 @@ import com.telefam.forrum.ui.icons.LucideIcons
 import com.telefam.forrum.ui.theme.ChatThemeColors
 import com.telefam.forrum.ui.theme.ChatThemeId
 import com.telefam.forrum.ui.theme.TelefamRed
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,21 +136,32 @@ fun ChatRoomScreen(
     onFetchSafetyNumber: suspend () -> SafetyNumberInfo,
     onConsumeViewOnce: (ChatMessageEntity) -> Unit,
     onRetryMessage: (ChatMessageEntity) -> Unit = {},
+    onFeedback: (String) -> Unit = {},
     onComingSoon: () -> Unit
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val themeColors = remember(chatTheme, isDark) { chatTheme.colors(isDark) }
     val imageLoader = rememberAnimatedImageLoader()
 
-    // Strict FLAG_SECURE screenshot & screen-recording prevention while inside E2EE chat room
-    DisposableEffect(Unit) {
+    // Enforce screenshot & screen-recording restriction dynamically based on effective chat privacy
+    DisposableEffect(conversation.canScreenshot) {
         val window = (view.context as? Activity)?.window
-        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (!conversation.canScreenshot) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         onDispose {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
             voiceController.stopPlayback()
             voiceController.stopRecording(discard = true)
         }
@@ -265,7 +289,7 @@ fun ChatRoomScreen(
                                     )
                                 }
                             }
-                            if (!conversation.isBlocked && conversation.peerOnline) {
+                            if (!conversation.isBlocked && conversation.showOnline && conversation.peerOnline) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
@@ -288,18 +312,21 @@ fun ChatRoomScreen(
                                 color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1
                             )
+                            val showTypingNow = conversation.showTyping && isPeerTyping
+                            val showOnlineNow = conversation.showOnline && conversation.peerOnline
                             val status = when {
                                 conversation.isBlocked -> ""
-                                isPeerTyping -> "typing…"
-                                conversation.peerOnline -> "online"
-                                conversation.peerLastActiveAtEpochMs > 0L -> "last seen ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(conversation.peerLastActiveAtEpochMs))}"
+                                showTypingNow -> "typing…"
+                                showOnlineNow -> "online"
+                                conversation.showLastSeen && conversation.peerLastActiveAtEpochMs > 0L ->
+                                    "last seen ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(conversation.peerLastActiveAtEpochMs))}"
                                 else -> ""
                             }
                             if (status.isNotEmpty()) {
                                 Text(
                                     text = status,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPeerTyping || conversation.peerOnline) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (showTypingNow || showOnlineNow) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
@@ -391,6 +418,7 @@ fun ChatRoomScreen(
                             items(messages, key = { it.clientMessageId }) { msg ->
                                 ChatMessageBubble(
                                     msg = msg,
+                                    conversation = conversation,
                                     viewportHeightPx = viewportHeightPx,
                                     themeColors = themeColors,
                                     bubbleMaxWidth = bubbleMaxWidth,
@@ -410,6 +438,32 @@ fun ChatRoomScreen(
                                         )
                                     },
                                     onReply = { replyTarget = msg },
+                                    onCopy = {
+                                        if (conversation.canCopyMessage && msg.bodyText.isNotBlank()) {
+                                            clipboard.setText(AnnotatedString(msg.bodyText))
+                                            onFeedback("Copied")
+                                        }
+                                    },
+                                    onShare = {
+                                        if (conversation.canShareChats && !msg.isViewOnce) {
+                                            val shareContent = msg.bodyText.ifBlank { msg.mediaUrl.orEmpty() }
+                                            if (shareContent.isNotBlank()) {
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, shareContent)
+                                                }
+                                                runCatching { context.startActivity(Intent.createChooser(sendIntent, "Share")) }
+                                            }
+                                        }
+                                    },
+                                    onSaveMedia = {
+                                        if (conversation.canSaveMedia && !msg.isViewOnce) {
+                                            scope.launch {
+                                                val saved = saveChatMediaToDownloads(context, msg)
+                                                onFeedback(if (saved) "Saved" else "Save failed")
+                                            }
+                                        }
+                                    },
                                     onRetry = { onRetryMessage(msg) }
                                 )
                             }
@@ -583,7 +637,9 @@ fun ChatRoomScreen(
                                     value = draftText,
                                     onValueChange = {
                                         draftText = it
-                                        onTypingChanged(it.isNotBlank())
+                                        if (conversation.showTyping) {
+                                            onTypingChanged(it.isNotBlank())
+                                        }
                                     },
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                                     cursorBrush = SolidColor(themeColors.accent),
@@ -617,7 +673,7 @@ fun ChatRoomScreen(
                                         onSendText(txt, replyTarget)
                                         draftText = ""
                                         replyTarget = null
-                                        onTypingChanged(false)
+                                        if (conversation.showTyping) onTypingChanged(false)
                                     }
                                 },
                                 modifier = Modifier.testTag("chat_send_button")
@@ -695,6 +751,7 @@ fun ChatRoomScreen(
 @Composable
 private fun ChatMessageBubble(
     msg: ChatMessageEntity,
+    conversation: ChatConversationEntity,
     viewportHeightPx: Float,
     themeColors: ChatThemeColors,
     bubbleMaxWidth: androidx.compose.ui.unit.Dp,
@@ -702,15 +759,30 @@ private fun ChatMessageBubble(
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
     onReply: () -> Unit,
+    onCopy: () -> Unit,
+    onShare: () -> Unit,
+    onSaveMedia: () -> Unit,
     onRetry: () -> Unit
 ) {
     var bubbleYFraction by remember { mutableFloatStateOf(0.5f) }
+    var actionsMenuOpen by remember { mutableStateOf(false) }
     val topColor = themeColors.scrollColor(bubbleYFraction)
     val bottomColor = themeColors.scrollColor((bubbleYFraction + 0.14f).coerceAtMost(1f))
     val timeStr = remember(msg.timestampEpochMs) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.timestampEpochMs))
     }
     val kind = MessageContentKind.fromWire(msg.contentKind)
+    val tickState = remember(msg.deliveryState, msg.timestampEpochMs, conversation.peerLastReadAtEpochMs, conversation.peerLastDeliveredAtEpochMs, conversation.showReadReceipts, conversation.showDeliveryStatus) {
+        ChatPrivacyUiHelpers.resolveTickState(
+            deliveryState = msg.deliveryState,
+            timestampEpochMs = msg.timestampEpochMs,
+            peerLastReadAtEpochMs = conversation.peerLastReadAtEpochMs,
+            peerLastDeliveredAtEpochMs = conversation.peerLastDeliveredAtEpochMs,
+            showReadReceipts = conversation.showReadReceipts,
+            showDeliveryStatus = conversation.showDeliveryStatus
+        )
+    }
+    val hasMedia = !msg.mediaUrl.isNullOrBlank() || !msg.localMediaPath.isNullOrBlank()
 
     Row(
         modifier = Modifier
@@ -720,90 +792,124 @@ private fun ChatMessageBubble(
             },
         horizontalArrangement = if (msg.isOutgoing) Arrangement.End else Arrangement.Start
     ) {
-        val isVisualSticker = kind == MessageContentKind.STICKER || kind == MessageContentKind.GIF || kind == MessageContentKind.CLIP
-        if (isVisualSticker && !msg.mediaUrl.isNullOrBlank()) {
-            Column(
-                horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start,
-                modifier = Modifier.pointerInput(msg.clientMessageId) {
-                    detectTapGestures(onLongPress = { onReply() })
-                }
-            ) {
-                AsyncImage(
-                    model = msg.mediaUrl,
-                    imageLoader = imageLoader,
-                    contentDescription = kind.wireValue,
-                    contentScale = if (kind == MessageContentKind.STICKER) ContentScale.Fit else ContentScale.Crop,
-                    modifier = Modifier
-                        .size(if (kind == MessageContentKind.STICKER) 150.dp else 200.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, Color.White.copy(alpha = 0.9f), inOverlay = true, onRetry = onRetry)
-            }
-        } else {
-            val bubbleMod = if (msg.isOutgoing) {
-                Modifier.background(Brush.verticalGradient(listOf(topColor, bottomColor)), RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
-            } else {
-                Modifier.background(themeColors.incomingSurface, RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp))
-            }
-            val textColor = if (msg.isOutgoing) themeColors.outgoingText else themeColors.incomingText
-            Column(
-                modifier = Modifier
-                    .widthIn(max = bubbleMaxWidth)
-                    .then(bubbleMod)
-                    .pointerInput(msg.clientMessageId) {
-                        detectTapGestures(onLongPress = { onReply() })
+        Box {
+            val isVisualSticker = kind == MessageContentKind.STICKER || kind == MessageContentKind.GIF || kind == MessageContentKind.CLIP
+            if (isVisualSticker && !msg.mediaUrl.isNullOrBlank()) {
+                Column(
+                    horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start,
+                    modifier = Modifier.pointerInput(msg.clientMessageId) {
+                        detectTapGestures(onLongPress = { actionsMenuOpen = true })
                     }
-                    .padding(horizontal = 13.dp, vertical = 8.dp)
-            ) {
-                if (!msg.replyPreview.isNullOrBlank()) {
-                    Box(
+                ) {
+                    AsyncImage(
+                        model = msg.mediaUrl,
+                        imageLoader = imageLoader,
+                        contentDescription = kind.wireValue,
+                        contentScale = if (kind == MessageContentKind.STICKER) ContentScale.Fit else ContentScale.Crop,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 5.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color.Black.copy(alpha = if (msg.isOutgoing) 0.18f else 0.06f))
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text(msg.replyPreview, maxLines = 1, fontSize = 12.sp, color = textColor.copy(alpha = 0.85f))
-                    }
+                            .size(if (kind == MessageContentKind.STICKER) 150.dp else 200.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    MessageMetaRow(timeStr, msg.isOutgoing, tickState, Color.White.copy(alpha = 0.9f), inOverlay = true, onRetry = onRetry)
                 }
-                if (kind == MessageContentKind.VOICE || kind == MessageContentKind.VOICE_VIEW_ONCE) {
-                    if (msg.viewOnceConsumed) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(
-                                modifier = Modifier.size(18.dp).clip(CircleShape).border(1.2.dp, textColor.copy(alpha = 0.6f), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("1", fontSize = 10.sp, color = textColor.copy(alpha = 0.6f))
+            } else {
+                val bubbleMod = if (msg.isOutgoing) {
+                    Modifier.background(Brush.verticalGradient(listOf(topColor, bottomColor)), RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
+                } else {
+                    Modifier.background(themeColors.incomingSurface, RoundedCornerShape(18.dp, 18.dp, 18.dp, 6.dp))
+                }
+                val textColor = if (msg.isOutgoing) themeColors.outgoingText else themeColors.incomingText
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = bubbleMaxWidth)
+                        .then(bubbleMod)
+                        .pointerInput(msg.clientMessageId) {
+                            detectTapGestures(onLongPress = { actionsMenuOpen = true })
+                        }
+                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                ) {
+                    if (!msg.replyPreview.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 5.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.Black.copy(alpha = if (msg.isOutgoing) 0.18f else 0.06f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(msg.replyPreview, maxLines = 1, fontSize = 12.sp, color = textColor.copy(alpha = 0.85f))
+                        }
+                    }
+                    if (kind == MessageContentKind.VOICE || kind == MessageContentKind.VOICE_VIEW_ONCE) {
+                        if (msg.viewOnceConsumed) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(
+                                    modifier = Modifier.size(18.dp).clip(CircleShape).border(1.2.dp, textColor.copy(alpha = 0.6f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("1", fontSize = 10.sp, color = textColor.copy(alpha = 0.6f))
+                                }
+                                Text("Opened", color = textColor.copy(alpha = 0.7f), fontSize = 14.sp)
                             }
-                            Text("Opened", color = textColor.copy(alpha = 0.7f), fontSize = 14.sp)
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.clickable(onClick = onTogglePlay)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlaying) LucideIcons.Pause else LucideIcons.Play,
+                                    contentDescription = "Play voice",
+                                    tint = textColor,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Text(
+                                    text = if (msg.isViewOnce) "Voice • 1×" else "Voice • ${(msg.durationMs / 1000L).coerceAtLeast(1)}s",
+                                    color = textColor,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.clickable(onClick = onTogglePlay)
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) LucideIcons.Pause else LucideIcons.Play,
-                                contentDescription = "Play voice",
-                                tint = textColor,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Text(
-                                text = if (msg.isViewOnce) "Voice • 1×" else "Voice • ${(msg.durationMs / 1000L).coerceAtLeast(1)}s",
-                                color = textColor,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
+                        Text(text = msg.bodyText, color = textColor, fontSize = 15.sp, lineHeight = 20.sp)
                     }
-                } else {
-                    Text(text = msg.bodyText, color = textColor, fontSize = 15.sp, lineHeight = 20.sp)
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Box(modifier = Modifier.align(Alignment.End)) {
+                        MessageMetaRow(timeStr, msg.isOutgoing, tickState, textColor.copy(alpha = 0.78f), inOverlay = false, onRetry = onRetry)
+                    }
                 }
-                Spacer(modifier = Modifier.height(3.dp))
-                Box(modifier = Modifier.align(Alignment.End)) {
-                    MessageMetaRow(timeStr, msg.isOutgoing, msg.deliveryState, textColor.copy(alpha = 0.78f), inOverlay = false, onRetry = onRetry)
+            }
+
+            DropdownMenu(
+                expanded = actionsMenuOpen,
+                onDismissRequest = { actionsMenuOpen = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Reply") },
+                    leadingIcon = { Icon(LucideIcons.Reply, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    onClick = { actionsMenuOpen = false; onReply() }
+                )
+                if (conversation.canCopyMessage && msg.bodyText.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Copy") },
+                        leadingIcon = { Icon(LucideIcons.Copy, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { actionsMenuOpen = false; onCopy() }
+                    )
+                }
+                if (conversation.canShareChats && !msg.isViewOnce) {
+                    DropdownMenuItem(
+                        text = { Text("Share") },
+                        leadingIcon = { Icon(LucideIcons.Share2, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { actionsMenuOpen = false; onShare() }
+                    )
+                }
+                if (conversation.canSaveMedia && !msg.isViewOnce && hasMedia) {
+                    DropdownMenuItem(
+                        text = { Text("Save media") },
+                        leadingIcon = { Icon(LucideIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        onClick = { actionsMenuOpen = false; onSaveMedia() }
+                    )
                 }
             }
         }
@@ -814,13 +920,12 @@ private fun ChatMessageBubble(
 private fun MessageMetaRow(
     timeStr: String,
     isOutgoing: Boolean,
-    deliveryState: String,
+    tickState: MessageTickState,
     tint: Color,
     inOverlay: Boolean,
     onRetry: () -> Unit = {}
 ) {
-    val isFailed = isOutgoing && deliveryState == MessageDeliveryState.FAILED.wireValue
-    val isPending = isOutgoing && deliveryState == MessageDeliveryState.PENDING_OFFLINE.wireValue
+    val isFailed = isOutgoing && tickState == MessageTickState.FAILED
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -836,8 +941,8 @@ private fun MessageMetaRow(
     ) {
         Text(timeStr, fontSize = 10.sp, color = tint)
         if (isOutgoing) {
-            when {
-                isFailed -> {
+            when (tickState) {
+                MessageTickState.FAILED -> {
                     Icon(
                         imageVector = LucideIcons.AlertCircle,
                         contentDescription = "Failed",
@@ -851,7 +956,7 @@ private fun MessageMetaRow(
                         modifier = Modifier.size(12.dp)
                     )
                 }
-                isPending -> {
+                MessageTickState.PENDING_OFFLINE -> {
                     Icon(
                         imageVector = LucideIcons.Clock,
                         contentDescription = "Pending",
@@ -859,7 +964,23 @@ private fun MessageMetaRow(
                         modifier = Modifier.size(12.dp)
                     )
                 }
-                else -> {
+                MessageTickState.READ -> {
+                    Icon(
+                        imageVector = LucideIcons.CheckCheck,
+                        contentDescription = "Read",
+                        tint = Color(0xFF7DD3FC),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+                MessageTickState.DELIVERED -> {
+                    Icon(
+                        imageVector = LucideIcons.CheckCheck,
+                        contentDescription = "Delivered",
+                        tint = tint,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+                MessageTickState.SENT -> {
                     Icon(
                         imageVector = LucideIcons.Check,
                         contentDescription = "Sent",
@@ -870,4 +991,56 @@ private fun MessageMetaRow(
             }
         }
     }
+}
+
+private suspend fun saveChatMediaToDownloads(context: Context, msg: ChatMessageEntity): Boolean = withContext(Dispatchers.IO) {
+    runCatching {
+        val localFile = msg.localMediaPath?.let { File(it) }?.takeIf { it.exists() }
+        val bytes: ByteArray = when {
+            localFile != null -> localFile.readBytes()
+            !msg.mediaUrl.isNullOrBlank() && msg.mediaUrl.startsWith("https://") -> {
+                val conn = (URL(msg.mediaUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8_000
+                    readTimeout = 15_000
+                }
+                conn.inputStream.use { it.readBytes() }.also { conn.disconnect() }
+            }
+            else -> return@runCatching false
+        }
+        val ext = when {
+            localFile != null -> localFile.extension.ifBlank { "m4a" }
+            msg.contentKind.equals("gif", ignoreCase = true) -> "gif"
+            msg.contentKind.equals("clip", ignoreCase = true) -> "mp4"
+            else -> "webp"
+        }
+        val mime = when (ext.lowercase()) {
+            "m4a" -> "audio/mp4"
+            "gif" -> "image/gif"
+            "mp4" -> "video/mp4"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            else -> "image/webp"
+        }
+        val fileName = "telefam_${System.currentTimeMillis()}.$ext"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Telefam")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching false
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                ?: return@runCatching false
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+            true
+        } else {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: return@runCatching false
+            File(dir, fileName).writeBytes(bytes)
+            true
+        }
+    }.getOrDefault(false)
 }

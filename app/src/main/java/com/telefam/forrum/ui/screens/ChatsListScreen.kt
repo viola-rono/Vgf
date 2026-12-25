@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.telefam.forrum.data.chat.ChatConversationEntity
 import com.telefam.forrum.data.chat.ChatFilterTab
+import com.telefam.forrum.data.chat.ChatPrivacyUiHelpers
 import com.telefam.forrum.data.chat.MessageDeliveryState
 import com.telefam.forrum.ui.components.TelefamLogoBadge
 import com.telefam.forrum.ui.icons.LucideIcons
@@ -65,6 +67,7 @@ import java.util.Locale
 fun ChatsListScreen(
     conversations: List<ChatConversationEntity>,
     typingPeerIds: Set<String>,
+    pendingRequestCount: Int = 0,
     isRefreshing: Boolean,
     isLoading: Boolean,
     onRefresh: () -> Unit,
@@ -124,6 +127,7 @@ fun ChatsListScreen(
                     contentDescription = "Chat settings",
                     fill = circleFill,
                     border = circleBorder,
+                    badgeCount = pendingRequestCount,
                     testTag = "chats_settings_button",
                     onClick = onOpenSettings
                 )
@@ -297,7 +301,7 @@ private fun ChatConversationRow(
                         )
                     }
                 }
-                if (!conv.isBlocked && conv.peerOnline) {
+                if (!conv.isBlocked && conv.showOnline && conv.peerOnline) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -444,8 +448,10 @@ private fun CircleIconAction(
     fill: Color,
     border: Color,
     testTag: String,
+    badgeCount: Int = 0,
     onClick: () -> Unit
 ) {
+    val badgeText = ChatPrivacyUiHelpers.formatBadgeCount(badgeCount)
     Box(
         modifier = Modifier
             .size(48.dp)
@@ -464,6 +470,26 @@ private fun CircleIconAction(
             contentAlignment = Alignment.Center
         ) {
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(20.dp))
+        }
+        if (badgeText != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(x = (-1).dp, y = 1.dp)
+                    .heightIn(min = 18.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(TelefamRed)
+                    .border(1.5.dp, MaterialTheme.colorScheme.background, RoundedCornerShape(50))
+                    .padding(horizontal = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = badgeText,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

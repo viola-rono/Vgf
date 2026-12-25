@@ -41,12 +41,25 @@ struct ChatsView: View {
                 .accessibilityLabel("Search chats")
 
                 Button { showSettings = true } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundColor(.primary)
-                        .frame(width: 44, height: 44)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(Circle())
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundColor(.primary)
+                            .frame(width: 44, height: 44)
+                            .background(Color.secondary.opacity(0.14))
+                            .clipShape(Circle())
+                        if let badge = ChatPrivacyIOSHelpers.formatBadgeCount(store.pendingRequestCount) {
+                            Text(badge)
+                                .font(.inter(10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Color.telefamRed)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(Color(UIColor.systemBackground), lineWidth: 1.5))
+                                .offset(x: 2, y: -2)
+                        }
+                    }
                 }
                 .accessibilityLabel("Chat settings")
             }
@@ -129,7 +142,7 @@ struct ChatsView: View {
                                                 .foregroundColor(.telefamRed)
                                         )
                                 }
-                                if convo.isOnline && !convo.isBlockedByViewer && !convo.isBlockedByPeer {
+                                if convo.isOnline && convo.effectivePrivacy.showOnline && !convo.isBlockedByViewer && !convo.isBlockedByPeer {
                                     Circle()
                                         .fill(Color.green)
                                         .frame(width: 13, height: 13)
@@ -153,7 +166,7 @@ struct ChatsView: View {
                                 }
                                 HStack(spacing: 4) {
                                     if convo.lastMessageFromMe {
-                                        statusGlyph(convo.lastMessageStatus)
+                                        statusGlyph(convo)
                                     }
                                     if convo.lastMessageIsViewOnce {
                                         Text("1")
@@ -161,9 +174,10 @@ struct ChatsView: View {
                                             .frame(width: 16, height: 16)
                                             .overlay(Circle().stroke(Color.secondary, lineWidth: 1.2))
                                     }
-                                    Text(convo.isTyping ? "typing…" : convo.lastMessagePreview)
+                                    let typingVisible = convo.isTyping && convo.effectivePrivacy.showTyping
+                                    Text(typingVisible ? "typing…" : convo.lastMessagePreview)
                                         .font(.inter(13, weight: .regular))
-                                        .foregroundColor(convo.isTyping ? .telefamRed : .secondary)
+                                        .foregroundColor(typingVisible ? .telefamRed : .secondary)
                                         .lineLimit(1)
                                     Spacer()
                                     if convo.unreadCount > 0 {
@@ -204,17 +218,16 @@ struct ChatsView: View {
     }
 
     @ViewBuilder
-    private func statusGlyph(_ status: ChatDeliveryStatus) -> some View {
-        switch status {
-        case .pending:
-            Image(systemName: "clock").font(.caption2).foregroundColor(.secondary)
-        case .sent:
-            Image(systemName: "checkmark").font(.caption2).foregroundColor(.secondary)
-        case .delivered, .read, .viewOnceConsumed:
-            Image(systemName: "checkmark").font(.caption2).foregroundColor(.blue)
-        case .failed:
-            Image(systemName: "exclamationmark.circle").font(.caption2).foregroundColor(.red)
-        }
+    private func statusGlyph(_ convo: ChatConversationItem) -> some View {
+        let tick = ChatPrivacyIOSHelpers.resolveTickState(
+            status: convo.lastMessageStatus,
+            timestampMs: convo.lastMessageTimestampMs,
+            peerLastReadAtMs: convo.peerLastReadAtEpochMs,
+            peerLastDeliveredAtMs: convo.peerLastDeliveredAtEpochMs,
+            showReadReceipts: convo.effectivePrivacy.showReadReceipts,
+            showDeliveryStatus: convo.effectivePrivacy.showDeliveryStatus
+        )
+        MessageTickView(state: tick, lightOnBubble: false)
     }
 
     private func formatShortTime(_ ms: Int64) -> String {
@@ -377,10 +390,27 @@ struct ChatsSettingsSheet: View {
                             Text("QR").foregroundColor(.secondary)
                         }
                     }
-                    HStack {
-                        Label("Privacy & Security", systemImage: "lock")
-                        Spacer()
-                        Text("Soon").foregroundColor(.secondary)
+                    NavigationLink {
+                        MessageRequestsView(store: store)
+                    } label: {
+                        HStack {
+                            Label("Message Requests", systemImage: "tray.and.arrow.down")
+                            Spacer()
+                            if let badge = ChatPrivacyIOSHelpers.formatBadgeCount(store.pendingRequestCount) {
+                                Text(badge)
+                                    .font(.inter(11, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .frame(minWidth: 22, minHeight: 20)
+                                    .background(Color.telefamRed)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                    NavigationLink {
+                        ChatPrivacyView(store: store)
+                    } label: {
+                        Label("Privacy", systemImage: "lock")
                     }
                     HStack {
                         Label("Storage & Data", systemImage: "folder")
@@ -535,5 +565,275 @@ private struct LinkedDeviceQrPreview: View {
         guard let output = filter.outputImage,
               let cg = context.createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: cg)
+    }
+}
+
+struct MessageTickView: View {
+    let state: MessageTickStateIOS
+    var lightOnBubble: Bool = true
+
+    var body: some View {
+        switch state {
+        case .pending:
+            Image(systemName: "clock")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(lightOnBubble ? .white.opacity(0.8) : .secondary)
+        case .failed:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(lightOnBubble ? .white : .red)
+        case .sent:
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(lightOnBubble ? .white.opacity(0.85) : .secondary)
+        case .delivered:
+            doubleCheck(color: lightOnBubble ? .white.opacity(0.85) : .secondary)
+        case .read:
+            doubleCheck(color: lightOnBubble ? Color(red: 0.49, green: 0.85, blue: 1.0) : .blue)
+        }
+    }
+
+    private func doubleCheck(color: Color) -> some View {
+        ZStack(alignment: .leading) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(color)
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(color)
+                .offset(x: 4.5)
+        }
+        .frame(width: 17, alignment: .leading)
+    }
+}
+
+struct ChatPrivacyView: View {
+    @ObservedObject var store: ChatsStore
+    @State private var draft = ChatPrivacySettingsIOS()
+    @State private var errorText: String?
+
+    var body: some View {
+        List {
+            Section("Who can message me") {
+                Picker("Who can message me", selection: Binding(
+                    get: { draft.whoCanMessage },
+                    set: { next in
+                        draft.whoCanMessage = next
+                        save()
+                    }
+                )) {
+                    ForEach(WhoCanMessageOptionIOS.allCases) { opt in
+                        Text(opt.label).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section("Activity") {
+                privacyToggleRow("Read receipts", icon: "checkmark.circle", value: $draft.readReceipts)
+                privacyToggleRow("Delivery status", icon: "checkmark.square", value: $draft.deliveryStatus)
+                privacyToggleRow("Typing indicators", icon: "ellipsis.bubble", value: $draft.typingIndicators)
+                privacyToggleRow("Online indicators", icon: "circle.fill", value: $draft.onlineIndicators)
+                privacyToggleRow("Last seen", icon: "clock", value: $draft.lastSeen)
+            }
+
+            Section("Protection") {
+                privacyToggleRow("Who can screenshot chats", icon: "camera.viewfinder", value: $draft.whoCanScreenshot)
+                privacyToggleRow("Who can share chats", icon: "square.and.arrow.up", value: $draft.whoCanShareChats)
+                privacyToggleRow("Who can save media", icon: "square.and.arrow.down", value: $draft.whoCanSaveMedia)
+                privacyToggleRow("Who can copy message", icon: "doc.on.doc", value: $draft.whoCanCopyMessage)
+            }
+
+            if let errorText {
+                Section {
+                    Text(errorText)
+                        .font(.inter(13, weight: .medium))
+                        .foregroundColor(.red)
+                }
+            }
+        }
+        .navigationTitle("Privacy")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            draft = store.privacySettings
+            Task {
+                await store.fetchPrivacySettings()
+                draft = store.privacySettings
+            }
+        }
+    }
+
+    private func privacyToggleRow(_ title: String, icon: String, value: Binding<ChatPrivacyToggleOption>) -> some View {
+        Toggle(isOn: Binding(
+            get: { value.wrappedValue.isEnabled },
+            set: { enabled in
+                value.wrappedValue = .fromBool(enabled)
+                save()
+            }
+        )) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 16))
+                    .foregroundColor(.telefamRed)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.inter(15, weight: .medium))
+                    Text(value.wrappedValue.isEnabled ? "Anyone" : "No one")
+                        .font(.inter(11, weight: .regular))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .tint(.telefamRed)
+    }
+
+    private func save() {
+        errorText = nil
+        let target = draft
+        Task {
+            let ok = await store.updatePrivacySettings(target)
+            if !ok {
+                draft = store.privacySettings
+                errorText = "Failed to save"
+            }
+        }
+    }
+}
+
+struct MessageRequestsView: View {
+    @ObservedObject var store: ChatsStore
+    @State private var busyId: String?
+    @State private var errorText: String?
+
+    var body: some View {
+        Group {
+            if store.messageRequests.isEmpty && !store.isLoadingRequests {
+                VStack(spacing: 10) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                    Text("No requests")
+                        .font(.inter(16, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(store.messageRequests) { req in
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                if let urlStr = req.visibleAvatarUrl, let url = URL(string: urlStr) {
+                                    AsyncImage(url: url) { img in
+                                        img.resizable().scaledToFill()
+                                    } placeholder: {
+                                        Circle().fill(Color.telefamRed.opacity(0.18))
+                                    }
+                                    .frame(width: 46, height: 46)
+                                    .clipShape(Circle())
+                                } else {
+                                    Circle()
+                                        .fill(Color.telefamRed.opacity(0.18))
+                                        .frame(width: 46, height: 46)
+                                        .overlay(
+                                            Text(req.initialLetter)
+                                                .font(.inter(16, weight: .bold))
+                                                .foregroundColor(.telefamRed)
+                                        )
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(req.effectiveDisplayName)
+                                        .font(.inter(15, weight: .bold))
+                                        .lineLimit(1)
+                                    Text("@\(req.peerUsername)")
+                                        .font(.inter(12, weight: .regular))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    if !req.lastMessagePreview.isEmpty {
+                                        Text(req.lastMessagePreview)
+                                            .font(.inter(13, weight: .regular))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                            }
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    perform(req.conversationId) { await store.acceptMessageRequest(req.conversationId) }
+                                } label: {
+                                    Text("Accept")
+                                        .font(.inter(13, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(maxWidth: .infinity, minHeight: 40)
+                                        .background(Color.telefamRed)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(busyId == req.conversationId)
+
+                                Button {
+                                    perform(req.conversationId) { await store.deleteMessageRequest(req.conversationId) }
+                                } label: {
+                                    Text("Delete")
+                                        .font(.inter(13, weight: .semibold))
+                                        .foregroundColor(.primary)
+                                        .frame(maxWidth: .infinity, minHeight: 40)
+                                        .background(Color.secondary.opacity(0.16))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(busyId == req.conversationId)
+
+                                Button {
+                                    perform(req.conversationId) { await store.blockMessageRequest(req.conversationId) }
+                                } label: {
+                                    Text("Block")
+                                        .font(.inter(13, weight: .semibold))
+                                        .foregroundColor(.red)
+                                        .frame(maxWidth: .infinity, minHeight: 40)
+                                        .background(Color.red.opacity(0.12))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(busyId == req.conversationId)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
+                .listStyle(.plain)
+                .refreshable { await store.refreshMessageRequests() }
+            }
+        }
+        .navigationTitle("Message Requests")
+        .navigationBarTitleDisplayMode(.inline)
+        .overlay(alignment: .bottom) {
+            if let errorText {
+                Text(errorText)
+                    .font(.inter(13, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.85))
+                    .clipShape(Capsule())
+                    .padding(.bottom, 16)
+            }
+        }
+        .task { await store.refreshMessageRequests() }
+    }
+
+    private func perform(_ id: String, action: @escaping () async -> Bool) {
+        guard busyId == nil else { return }
+        busyId = id
+        errorText = nil
+        Task {
+            let ok = await action()
+            busyId = nil
+            if !ok {
+                errorText = "Request failed"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { errorText = nil }
+            }
+        }
     }
 }

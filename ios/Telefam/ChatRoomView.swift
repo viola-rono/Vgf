@@ -15,6 +15,11 @@ struct ChatRoomView: View {
     @State private var greetingSticker: KlipdropItemDTO?
     @State private var isScreenCaptured = UIScreen.main.isCaptured
     @State private var toastText: String?
+    @State private var shareTextItem: String?
+
+    private var liveConversation: ChatConversationItem {
+        store.conversations.first(where: { $0.conversationId == conversation.conversationId }) ?? conversation
+    }
 
     private var chatTheme: TelefamChatTheme {
         TelefamChatTheme.from(raw: chatThemeRaw)
@@ -25,6 +30,23 @@ struct ChatRoomView: View {
 
     private var messages: [ChatMessageItem] {
         store.messagesByConvo[conversation.conversationId] ?? []
+    }
+
+    private var statusText: String {
+        let c = liveConversation
+        if c.isBlockedByViewer { return "blocked" }
+        if c.isTyping && c.effectivePrivacy.showTyping { return "typing…" }
+        if c.isOnline && c.effectivePrivacy.showOnline { return "online" }
+        if c.effectivePrivacy.showLastSeen {
+            if let sec = c.lastSeenEpochSec, sec > 0 {
+                let d = Date(timeIntervalSince1970: Double(sec))
+                let f = RelativeDateTimeFormatter()
+                f.unitsStyle = .short
+                return "last seen \(f.localizedString(for: d, relativeTo: Date()))"
+            }
+            return "last seen recently"
+        }
+        return ""
     }
 
     var body: some View {
@@ -62,13 +84,15 @@ struct ChatRoomView: View {
                                     .overlay(Text(conversation.initialLetter).font(.inter(15, weight: .bold)).foregroundColor(.telefamRed))
                             }
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(conversation.effectiveDisplayName)
+                                Text(liveConversation.effectiveDisplayName)
                                     .font(.inter(16, weight: .bold))
                                     .foregroundColor(.primary)
                                     .lineLimit(1)
-                                Text(conversation.isBlockedByViewer ? "blocked" : (conversation.isTyping ? "typing…" : (conversation.isOnline ? "online" : "last seen recently")))
-                                    .font(.inter(11, weight: .regular))
-                                    .foregroundColor(conversation.isTyping ? .telefamRed : .secondary)
+                                if !statusText.isEmpty {
+                                    Text(statusText)
+                                        .font(.inter(11, weight: .regular))
+                                        .foregroundColor((liveConversation.isTyping && liveConversation.effectivePrivacy.showTyping) ? .telefamRed : .secondary)
+                                }
                             }
                             Spacer()
                         }
@@ -232,8 +256,8 @@ struct ChatRoomView: View {
                 }
             }
 
-            // Screenshot / screen-recording privacy shield
-            if isScreenCaptured {
+            // Screenshot / screen-recording privacy shield (gated by effectivePrivacy.canScreenshot)
+            if isScreenCaptured && !liveConversation.effectivePrivacy.canScreenshot {
                 Rectangle()
                     .fill(.ultraThinMaterial)
                     .ignoresSafeArea()
@@ -284,6 +308,14 @@ struct ChatRoomView: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(
+            get: { shareTextItem != nil },
+            set: { if !$0 { shareTextItem = nil } }
+        )) {
+            if let text = shareTextItem {
+                ActivityShareSheet(items: [text])
+            }
+        }
     }
 
     private func bubbleView(_ msg: ChatMessageItem, ratio: CGFloat) -> some View {
@@ -327,9 +359,15 @@ struct ChatRoomView: View {
                         }
                         .accessibilityLabel("Retry")
                     } else {
-                        Image(systemName: msg.status == .pending ? "clock" : "checkmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.85))
+                        let tick = ChatPrivacyIOSHelpers.resolveTickState(
+                            status: msg.status,
+                            timestampMs: msg.timestampMs,
+                            peerLastReadAtMs: liveConversation.peerLastReadAtEpochMs,
+                            peerLastDeliveredAtMs: liveConversation.peerLastDeliveredAtEpochMs,
+                            showReadReceipts: liveConversation.effectivePrivacy.showReadReceipts,
+                            showDeliveryStatus: liveConversation.effectivePrivacy.showDeliveryStatus
+                        )
+                        MessageTickView(state: tick, lightOnBubble: true)
                     }
                 }
             }
@@ -347,7 +385,57 @@ struct ChatRoomView: View {
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: 18))
+            .contextMenu {
+                if liveConversation.effectivePrivacy.canCopyMessage && !msg.bodyText.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = msg.bodyText
+                        showToast("Copied")
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                }
+                if liveConversation.effectivePrivacy.canShareChats {
+                    let payload = msg.bodyText.isEmpty ? (msg.mediaUrl ?? "") : msg.bodyText
+                    if !payload.isEmpty {
+                        Button {
+                            shareTextItem = payload
+                        } label: {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+                if liveConversation.effectivePrivacy.canSaveMedia,
+                   !msg.isViewOnce,
+                   let urlStr = msg.mediaUrl,
+                   KlipdropClient.isSafeKlipyMediaURL(urlStr) {
+                    Button {
+                        saveMedia(urlString: urlStr)
+                    } label: {
+                        Label("Save media", systemImage: "square.and.arrow.down")
+                    }
+                }
+            }
             if !msg.isFromMe { Spacer(minLength: 56) }
+        }
+    }
+
+    private func saveMedia(urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        Task {
+            do {
+                let (data, res) = try await URLSession.shared.data(from: url)
+                guard let http = res as? HTTPURLResponse, http.statusCode == 200,
+                      let image = UIImage(data: data) else {
+                    await MainActor.run { showToast("Save failed") }
+                    return
+                }
+                await MainActor.run {
+                    UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+                    showToast("Saved")
+                }
+            } catch {
+                await MainActor.run { showToast("Save failed") }
+            }
         }
     }
 
@@ -412,4 +500,12 @@ private struct KlipdropPickerIOS: View {
             }
         }
     }
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

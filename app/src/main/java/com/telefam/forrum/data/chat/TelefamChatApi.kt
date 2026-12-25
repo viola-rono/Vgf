@@ -52,6 +52,39 @@ data class PreKeyBundleWireDto(
 data class PreKeyBundleListWireResponse(val devices: List<PreKeyBundleWireDto>)
 
 @JsonClass(generateAdapter = true)
+data class ChatPrivacyWireDto(
+    val readReceipts: String = "ANYONE",
+    val deliveryStatus: String = "ANYONE",
+    val typingIndicators: String = "ANYONE",
+    val whoCanScreenshot: String = "ANYONE",
+    val whoCanShareChats: String = "ANYONE",
+    val whoCanSaveMedia: String = "ANYONE",
+    val whoCanCopyMessage: String = "ANYONE",
+    val onlineIndicators: String = "ANYONE",
+    val lastSeen: String = "ANYONE",
+    val whoCanMessage: String = "ANYONE"
+)
+
+@JsonClass(generateAdapter = true)
+data class EffectiveChatPrivacyWireDto(
+    val showReadReceipts: Boolean = true,
+    val showDeliveryStatus: Boolean = true,
+    val showTyping: Boolean = true,
+    val canScreenshot: Boolean = true,
+    val canShareChats: Boolean = true,
+    val canSaveMedia: Boolean = true,
+    val canCopyMessage: Boolean = true,
+    val showOnline: Boolean = true,
+    val showLastSeen: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class PendingRequestCountWireResponse(val count: Int = 0)
+
+@JsonClass(generateAdapter = true)
+data class MarkDeliveredWireRequest(val deliveredUpToEpochMs: Long)
+
+@JsonClass(generateAdapter = true)
 data class ConversationSummaryWireDto(
     val conversationId: String,
     val peerUserId: String,
@@ -70,11 +103,19 @@ data class ConversationSummaryWireDto(
     val lastMessageAtEpochMs: Long? = null,
     val lastMessageContentKind: String? = null,
     val lastMessageIsViewOnce: Boolean = false,
-    val lastMessageSenderId: String? = null
+    val lastMessageSenderId: String? = null,
+    val requestStatus: String = "ACCEPTED",
+    val requestedById: String? = null,
+    val peerLastReadAtEpochMs: Long = 0L,
+    val peerLastDeliveredAtEpochMs: Long = 0L,
+    val effectivePrivacy: EffectiveChatPrivacyWireDto = EffectiveChatPrivacyWireDto()
 )
 
 @JsonClass(generateAdapter = true)
-data class ConversationsListWireResponse(val items: List<ConversationSummaryWireDto>)
+data class ConversationsListWireResponse(
+    val items: List<ConversationSummaryWireDto>,
+    val pendingRequestCount: Int = 0
+)
 
 @JsonClass(generateAdapter = true)
 data class EnsureConversationWireRequest(val peerUserId: String)
@@ -178,6 +219,27 @@ interface TelefamChatApi {
     @GET("v1/devices/{targetUserId}/prekeys")
     suspend fun fetchPreKeyBundles(@Path("targetUserId") targetUserId: String): Response<PreKeyBundleListWireResponse>
 
+    @GET("v1/chats/privacy")
+    suspend fun getPrivacy(): Response<ChatPrivacyWireDto>
+
+    @PUT("v1/chats/privacy")
+    suspend fun updatePrivacy(@Body body: ChatPrivacyWireDto): Response<ChatPrivacyWireDto>
+
+    @GET("v1/chats/requests")
+    suspend fun listMessageRequests(): Response<ConversationsListWireResponse>
+
+    @GET("v1/chats/requests/count")
+    suspend fun getPendingRequestCount(): Response<PendingRequestCountWireResponse>
+
+    @POST("v1/chats/requests/{conversationId}/accept")
+    suspend fun acceptMessageRequest(@Path("conversationId") conversationId: String): Response<PendingRequestCountWireResponse>
+
+    @POST("v1/chats/requests/{conversationId}/delete")
+    suspend fun deleteMessageRequest(@Path("conversationId") conversationId: String): Response<PendingRequestCountWireResponse>
+
+    @POST("v1/chats/requests/{conversationId}/block")
+    suspend fun blockMessageRequest(@Path("conversationId") conversationId: String): Response<PendingRequestCountWireResponse>
+
     @GET("v1/chats")
     suspend fun listConversations(): Response<ConversationsListWireResponse>
 
@@ -198,6 +260,12 @@ interface TelefamChatApi {
     suspend fun markRead(
         @Path("conversationId") conversationId: String,
         @Body body: MarkReadWireRequest
+    ): Response<Unit>
+
+    @POST("v1/chats/{conversationId}/delivered")
+    suspend fun markDelivered(
+        @Path("conversationId") conversationId: String,
+        @Body body: MarkDeliveredWireRequest
     ): Response<Unit>
 
     @PUT("v1/chats/{conversationId}/settings")

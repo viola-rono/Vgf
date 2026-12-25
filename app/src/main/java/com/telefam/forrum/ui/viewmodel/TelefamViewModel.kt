@@ -11,6 +11,7 @@ import com.telefam.forrum.data.auth.GoogleSignInHelper
 import com.telefam.forrum.data.auth.GoogleSignInResult
 import com.telefam.forrum.data.chat.ChatConversationEntity
 import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.ChatPrivacySettings
 import com.telefam.forrum.data.chat.ChatRepository
 import com.telefam.forrum.data.chat.KlipdropItem
 import com.telefam.forrum.data.chat.MessageContentKind
@@ -198,6 +199,15 @@ data class TelefamUiState(
     val isChatsLoading: Boolean = false,
     val isChatsRefreshing: Boolean = false,
     val showChatsSettings: Boolean = false,
+    val showChatPrivacyScreen: Boolean = false,
+    val showMessageRequestsScreen: Boolean = false,
+    val chatPrivacySettings: ChatPrivacySettings = ChatPrivacySettings(),
+    val isSavingChatPrivacy: Boolean = false,
+    val messageRequests: List<ChatConversationEntity> = emptyList(),
+    val pendingRequestCount: Int = 0,
+    val isMessageRequestsLoading: Boolean = false,
+    val isMessageRequestsRefreshing: Boolean = false,
+    val busyRequestConversationId: String? = null,
     val showPinBackupDialog: Boolean = false,
     val showPinRestorePrompt: Boolean = false,
     val showLinkedDevicesSheet: Boolean = false,
@@ -205,7 +215,13 @@ data class TelefamUiState(
     val pinError: String? = null,
     // Push notifications state
     val notificationPreferences: NotificationPreferences = NotificationPreferences(),
-    val shouldPromptNotificationPermission: Boolean = false
+    val shouldPromptNotificationPermission: Boolean = false,
+    // Telefam Stories state
+    val stories: List<com.telefam.forrum.data.stories.StoryGroupModel> = emptyList(),
+    val storyUploadState: com.telefam.forrum.data.stories.StoryUploadProgress? = null,
+    val storyMutualFriends: List<com.telefam.forrum.data.stories.StoryAudienceMember> = emptyList(),
+    val showStoryCreator: Boolean = false,
+    val activeStoryViewerIndex: Int? = null
 ) {
     val isAuthBusy: Boolean
         get() = isSendingOtp || isGoogleLoading || isVerifyingOtp
@@ -249,6 +265,10 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         sessionStore = sessionStore,
         wsBaseUrl = apiClient.apiBaseUrl
     )
+    val storyRepository = com.telefam.forrum.data.stories.StoryRepository(
+        context = application,
+        apiClient = apiClient
+    )
     private val googleSignInHelper = GoogleSignInHelper()
     private val imageDownloadClient = okhttp3.OkHttpClient.Builder()
         .followRedirects(false)
@@ -283,6 +303,7 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         observePreferencesAndSession()
         observeConnectivity()
         observeRealtimeEvents()
+        observeStories()
         bootstrapApp()
     }
 
@@ -711,7 +732,26 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             viewModelScope.launch {
+                chatRepository.observeIncomingRequests(ownerId).collect { reqs ->
+                    _uiState.update { it.copy(messageRequests = reqs) }
+                }
+            }
+            viewModelScope.launch {
+                chatRepository.pendingRequestCount.collect { count ->
+                    _uiState.update { it.copy(pendingRequestCount = count) }
+                }
+            }
+            viewModelScope.launch {
+                preferences.getChatPrivacySettings(ownerId).collect { priv ->
+                    _uiState.update { it.copy(chatPrivacySettings = priv) }
+                }
+            }
+            viewModelScope.launch {
                 syncNotificationPreferencesAndToken(ownerId)
+            }
+            viewModelScope.launch {
+                refreshChatPrivacy(ownerId)
+                chatRepository.refreshPendingRequestCount()
             }
         }
         if (typingObserveJob == null) {
@@ -894,6 +934,120 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun observeStories() {
+        viewModelScope.launch {
+            storyRepository.allStories.collect { list ->
+                _uiState.update { it.copy(stories = list) }
+            }
+        }
+        viewModelScope.launch {
+            storyRepository.uploadState.collect { upload ->
+                _uiState.update { it.copy(storyUploadState = upload) }
+            }
+        }
+        viewModelScope.launch {
+            storyRepository.mutualFriends.collect { friends ->
+                _uiState.update { it.copy(storyMutualFriends = friends) }
+            }
+        }
+        if (sessionStore.currentSession() != null) {
+            refreshStories()
+        }
+    }
+
+    fun refreshStories() {
+        viewModelScope.launch {
+            storyRepository.refreshFeed(includeSeen = true)
+        }
+    }
+
+    fun openStoryCreator() {
+        _uiState.update { it.copy(showStoryCreator = true) }
+        viewModelScope.launch { storyRepository.refreshMutualFriends() }
+    }
+
+    fun closeStoryCreator() {
+        _uiState.update { it.copy(showStoryCreator = false) }
+    }
+
+    fun openStoryViewer(group: com.telefam.forrum.data.stories.StoryGroupModel) {
+        val ranked = com.telefam.forrum.data.stories.StoryFeedRanker.rankForHome(_uiState.value.stories, includeSeen = false)
+        val idx = ranked.indexOfFirst { it.storyId == group.storyId }.coerceAtLeast(0)
+        _uiState.update { it.copy(activeStoryViewerIndex = idx) }
+    }
+
+    fun closeStoryViewer() {
+        _uiState.update { it.copy(activeStoryViewerIndex = null) }
+    }
+
+    fun submitStory(
+        slides: List<com.telefam.forrum.data.stories.StoryDraftSlide>,
+        visibility: com.telefam.forrum.data.stories.StoryVisibility,
+        expiresHours: Int,
+        aiLabeled: Boolean,
+        locationLabel: String?,
+        linkUrl: String?,
+        linkLabel: String?,
+        musicTrack: com.telefam.forrum.data.stories.StoryMusicTrack?,
+        customAudienceIds: List<String>
+    ) {
+        _uiState.update { it.copy(showStoryCreator = false) }
+        storyRepository.enqueueStoryUpload(
+            slides = slides,
+            visibility = visibility,
+            expiresHours = expiresHours,
+            aiLabeled = aiLabeled,
+            locationLabel = locationLabel,
+            linkUrl = linkUrl,
+            linkLabel = linkLabel,
+            musicTrack = musicTrack,
+            customAudienceIds = customAudienceIds
+        )
+        showTransientMessage("Uploading story")
+    }
+
+    fun replyToStoryInInbox(
+        group: com.telefam.forrum.data.stories.StoryGroupModel,
+        itemId: String,
+        replyText: String
+    ) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            val conv = _uiState.value.conversations.firstOrNull { it.peerUserId == group.ownerId }
+                ?: runCatching {
+                    chatRepository.openOrCreateConversation(
+                        ownerUserId = ownerId,
+                        peerUserId = group.ownerId,
+                        peerDisplayName = group.ownerDisplayName,
+                        peerUsername = group.ownerUsername,
+                        peerAvatarUrl = group.ownerAvatarUrl,
+                        peerNickname = null,
+                        isBlockedByViewer = false,
+                        isBlockedByPeer = false
+                    )
+                }.getOrNull()
+            if (conv != null) {
+                chatRepository.sendMessageOfflineFirst(
+                    ownerUserId = ownerId,
+                    conversation = conv,
+                    kind = MessageContentKind.TEXT,
+                    text = replyText,
+                    replyToId = "story:$itemId",
+                    replyPreview = "Story • ${group.ownerDisplayName.ifBlank { group.ownerUsername }}"
+                )
+            }
+            showTransientMessage("Sent")
+        }
+    }
+
+    fun blockStoryUser(targetUserId: String) {
+        viewModelScope.launch {
+            runCatching { apiClient.authApi.blockUser(targetUserId) }
+            storyRepository.muteUser(targetUserId, muted = true)
+            showTransientMessage("Blocked")
+        }
+    }
+
     fun sendChatKlipdrop(item: KlipdropItem, replyTo: ChatMessageEntity?) {
         val ownerId = sessionStore.currentSession()?.userId ?: return
         val convId = _uiState.value.activeConversationId ?: return
@@ -1022,9 +1176,117 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setShowChatsSettings(show: Boolean) { _uiState.update { it.copy(showChatsSettings = show) } }
+    fun setShowChatPrivacyScreen(show: Boolean) {
+        _uiState.update { it.copy(showChatPrivacyScreen = show) }
+        if (show) {
+            sessionStore.currentSession()?.userId?.let { ownerId ->
+                viewModelScope.launch { refreshChatPrivacy(ownerId) }
+            }
+        }
+    }
+    fun setShowMessageRequestsScreen(show: Boolean) {
+        _uiState.update { it.copy(showMessageRequestsScreen = show) }
+        if (show) {
+            refreshMessageRequests(isPullToRefresh = false)
+        }
+    }
     fun setShowPinBackupDialog(show: Boolean) { _uiState.update { it.copy(showPinBackupDialog = show, pinError = null) } }
     fun setShowLinkedDevicesSheet(show: Boolean) { _uiState.update { it.copy(showLinkedDevicesSheet = show) } }
     fun dismissPinRestorePrompt() { _uiState.update { it.copy(showPinRestorePrompt = false, pinError = null) } }
+
+    private suspend fun refreshChatPrivacy(ownerId: String) {
+        chatRepository.fetchPrivacySettings().onSuccess { serverSettings ->
+            preferences.saveChatPrivacySettings(ownerId, serverSettings)
+            _uiState.update { it.copy(chatPrivacySettings = serverSettings) }
+        }
+    }
+
+    fun updateChatPrivacySettings(updated: ChatPrivacySettings) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val previous = _uiState.value.chatPrivacySettings
+        _uiState.update { it.copy(chatPrivacySettings = updated, isSavingChatPrivacy = true) }
+        viewModelScope.launch {
+            preferences.saveChatPrivacySettings(ownerId, updated)
+            chatRepository.updatePrivacySettings(updated)
+                .onSuccess { saved ->
+                    preferences.saveChatPrivacySettings(ownerId, saved)
+                    _uiState.update { it.copy(chatPrivacySettings = saved, isSavingChatPrivacy = false) }
+                    chatRepository.refreshConversations(ownerId)
+                }
+                .onFailure {
+                    if (!_uiState.value.isOnline) {
+                        _uiState.update { it.copy(isSavingChatPrivacy = false) }
+                        showTransientMessage("Offline")
+                    } else {
+                        preferences.saveChatPrivacySettings(ownerId, previous)
+                        _uiState.update { it.copy(chatPrivacySettings = previous, isSavingChatPrivacy = false) }
+                        showTransientMessage("Update failed")
+                    }
+                }
+        }
+    }
+
+    fun refreshMessageRequests(isPullToRefresh: Boolean = true) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        _uiState.update {
+            it.copy(
+                isMessageRequestsRefreshing = isPullToRefresh,
+                isMessageRequestsLoading = !isPullToRefresh && it.messageRequests.isEmpty()
+            )
+        }
+        viewModelScope.launch {
+            chatRepository.refreshMessageRequests(ownerId)
+            _uiState.update { it.copy(isMessageRequestsRefreshing = false, isMessageRequestsLoading = false) }
+        }
+    }
+
+    fun acceptMessageRequest(request: ChatConversationEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        if (_uiState.value.busyRequestConversationId != null) return
+        _uiState.update { it.copy(busyRequestConversationId = request.conversationId) }
+        viewModelScope.launch {
+            chatRepository.acceptMessageRequest(ownerId, request.conversationId)
+                .onSuccess { showTransientMessage("Accepted") }
+                .onFailure { showTransientMessage("Failed") }
+            _uiState.update { it.copy(busyRequestConversationId = null) }
+        }
+    }
+
+    fun deleteMessageRequest(request: ChatConversationEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        if (_uiState.value.busyRequestConversationId != null) return
+        _uiState.update { it.copy(busyRequestConversationId = request.conversationId) }
+        viewModelScope.launch {
+            chatRepository.deleteMessageRequest(ownerId, request.conversationId)
+                .onSuccess { showTransientMessage("Deleted") }
+                .onFailure { showTransientMessage("Failed") }
+            _uiState.update { it.copy(busyRequestConversationId = null) }
+        }
+    }
+
+    fun blockMessageRequest(request: ChatConversationEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        if (_uiState.value.busyRequestConversationId != null) return
+        _uiState.update { it.copy(busyRequestConversationId = request.conversationId) }
+        viewModelScope.launch {
+            chatRepository.blockMessageRequest(ownerId, request.conversationId)
+                .onSuccess { showTransientMessage("Blocked") }
+                .onFailure { showTransientMessage("Failed") }
+            _uiState.update { it.copy(busyRequestConversationId = null) }
+        }
+    }
+
+    fun openMessageRequestPeerProfile(request: ChatConversationEntity) {
+        openUserProfile(
+            ContactUser(
+                userId = request.peerUserId,
+                displayName = request.peerDisplayName,
+                username = request.peerUsername,
+                avatarUrl = if (request.isBlocked) null else request.peerAvatarUrl,
+                nickname = request.peerNickname
+            )
+        )
+    }
 
     fun saveBackupPin(pin: String) {
         val ownerId = sessionStore.currentSession()?.userId ?: return
@@ -2060,6 +2322,7 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                 ownerProfileLocalStore.clearUser(previousUserId)
                 userProfileLocalStore.clearUser(previousUserId)
                 chatRepository.wipeAccountData(previousUserId)
+                storyRepository.wipeForLogout()
             } else {
                 TelefamNotificationManager.cancelAllForLogout(getApplication())
             }
@@ -2966,6 +3229,7 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                             destination = TelefamDestination.Home
                         )
                     }
+                    refreshStories()
                 }
                 is ProfileSaveResult.UsernameConflict -> _uiState.update {
                     it.copy(

@@ -74,6 +74,36 @@ data class PreKeyBundleWireDto(
 data class PreKeyBundleListResponse(val devices: List<PreKeyBundleWireDto>)
 
 @Serializable
+data class ChatPrivacyWireDto(
+    val readReceipts: String = "ANYONE",
+    val deliveryStatus: String = "ANYONE",
+    val typingIndicators: String = "ANYONE",
+    val whoCanScreenshot: String = "ANYONE",
+    val whoCanShareChats: String = "ANYONE",
+    val whoCanSaveMedia: String = "ANYONE",
+    val whoCanCopyMessage: String = "ANYONE",
+    val onlineIndicators: String = "ANYONE",
+    val lastSeen: String = "ANYONE",
+    val whoCanMessage: String = "ANYONE"
+)
+
+@Serializable
+data class EffectiveChatPrivacyWireDto(
+    val showReadReceipts: Boolean = true,
+    val showDeliveryStatus: Boolean = true,
+    val showTyping: Boolean = true,
+    val canScreenshot: Boolean = true,
+    val canShareChats: Boolean = true,
+    val canSaveMedia: Boolean = true,
+    val canCopyMessage: Boolean = true,
+    val showOnline: Boolean = true,
+    val showLastSeen: Boolean = true
+)
+
+@Serializable
+data class PendingRequestCountResponse(val count: Int)
+
+@Serializable
 data class ConversationSummaryWireDto(
     val conversationId: String,
     val peerUserId: String,
@@ -92,11 +122,19 @@ data class ConversationSummaryWireDto(
     val lastMessageAtEpochMs: Long?,
     val lastMessageContentKind: String?,
     val lastMessageIsViewOnce: Boolean,
-    val lastMessageSenderId: String?
+    val lastMessageSenderId: String?,
+    val requestStatus: String = "ACCEPTED",
+    val requestedById: String? = null,
+    val peerLastReadAtEpochMs: Long = 0L,
+    val peerLastDeliveredAtEpochMs: Long = 0L,
+    val effectivePrivacy: EffectiveChatPrivacyWireDto = EffectiveChatPrivacyWireDto()
 )
 
 @Serializable
-data class ConversationsListResponse(val items: List<ConversationSummaryWireDto>)
+data class ConversationsListResponse(
+    val items: List<ConversationSummaryWireDto>,
+    val pendingRequestCount: Int = 0
+)
 
 @Serializable
 data class EnsureConversationRequest(val peerUserId: String)
@@ -148,6 +186,9 @@ data class MessagesPageResponse(val items: List<ChatMessageWireDto>, val hasMore
 
 @Serializable
 data class MarkReadRequest(val readUpToEpochMs: Long)
+
+@Serializable
+data class MarkDeliveredRequest(val deliveredUpToEpochMs: Long)
 
 @Serializable
 data class UpdateConversationSettingsRequest(
@@ -289,33 +330,145 @@ fun Routing.installChatRoutes(
     }
 
     route("/v1/chats") {
+        get("/privacy") {
+            val (userId, _) = authAndDevice(call) ?: return@get
+            if (!rateLimit(call, "CHAT_PRIVACY_USER", userId.toString(), 60L, 60)) return@get
+            val record = chatDb.getPrivacySettings(userId)
+            call.respond(HttpStatusCode.OK, record.toWireDto())
+        }
+
+        put("/privacy") {
+            val (userId, _) = authAndDevice(call) ?: return@put
+            if (!rateLimit(call, "CHAT_PRIVACY_USER", userId.toString(), 60L, 40)) return@put
+            val body = call.receive<ChatPrivacyWireDto>()
+            val binaryFields = listOf(
+                body.readReceipts, body.deliveryStatus, body.typingIndicators,
+                body.whoCanScreenshot, body.whoCanShareChats, body.whoCanSaveMedia,
+                body.whoCanCopyMessage, body.onlineIndicators, body.lastSeen
+            )
+            if (binaryFields.any { !ChatPrivacyPolicyMath.isValidBinary(it) } ||
+                !ChatPrivacyPolicyMath.isValidWhoCanMessage(body.whoCanMessage)
+            ) {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_PRIVACY", "Invalid privacy option."))
+                return@put
+            }
+            val saved = chatDb.upsertPrivacySettings(
+                userId,
+                ChatPrivacyRecord(
+                    readReceipts = body.readReceipts.uppercase(),
+                    deliveryStatus = body.deliveryStatus.uppercase(),
+                    typingIndicators = body.typingIndicators.uppercase(),
+                    whoCanScreenshot = body.whoCanScreenshot.uppercase(),
+                    whoCanShareChats = body.whoCanShareChats.uppercase(),
+                    whoCanSaveMedia = body.whoCanSaveMedia.uppercase(),
+                    whoCanCopyMessage = body.whoCanCopyMessage.uppercase(),
+                    onlineIndicators = body.onlineIndicators.uppercase(),
+                    lastSeen = body.lastSeen.uppercase(),
+                    whoCanMessage = body.whoCanMessage.uppercase()
+                )
+            )
+            call.respond(HttpStatusCode.OK, saved.toWireDto())
+        }
+
+        get("/requests") {
+            val (userId, deviceId) = authAndDevice(call) ?: return@get
+            if (!rateLimit(call, "CHAT_REQUESTS_USER", userId.toString(), 60L, 60)) return@get
+            val (items, pendingCount) = chatDb.listMessageRequests(userId, deviceId)
+            call.respond(
+                HttpStatusCode.OK,
+                ConversationsListResponse(
+                    items = items.map { it.toSummaryWireDto(chatHub, publicBaseUrl, avatarUrlSigner) },
+                    pendingRequestCount = pendingCount
+                )
+            )
+        }
+
+        get("/requests/count") {
+            val (userId, _) = authAndDevice(call) ?: return@get
+            if (!rateLimit(call, "CHAT_REQUESTS_USER", userId.toString(), 60L, 90)) return@get
+            call.respond(HttpStatusCode.OK, PendingRequestCountResponse(chatDb.getPendingRequestCount(userId)))
+        }
+
+        post("/requests/{conversationId}/accept") {
+            val (userId, _) = authAndDevice(call) ?: return@post
+            if (!rateLimit(call, "CHAT_REQUESTS_USER", userId.toString(), 60L, 40)) return@post
+            val convId = runCatching { UUID.fromString(call.parameters["conversationId"]) }.getOrNull() ?: run {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_CONVERSATION", "Invalid chat."))
+                return@post
+            }
+            val result = chatDb.acceptMessageRequest(userId, convId)
+            if (!result.success) {
+                call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Request unavailable."))
+                return@post
+            }
+            val resolvedEvt = buildJsonObject {
+                put("event", "message_request_resolved")
+                put("conversationId", convId.toString())
+                put("action", "accepted")
+                put("pendingRequestCount", result.remainingPendingCount)
+            }.toString()
+            chatHub.sendToUser(userId, resolvedEvt)
+            result.peerUserId?.let { peer ->
+                val acceptedEvt = buildJsonObject {
+                    put("event", "request_accepted")
+                    put("conversationId", convId.toString())
+                    put("peerUserId", userId.toString())
+                }.toString()
+                chatHub.sendToUser(peer, acceptedEvt)
+            }
+            call.respond(HttpStatusCode.OK, PendingRequestCountResponse(result.remainingPendingCount))
+        }
+
+        post("/requests/{conversationId}/delete") {
+            val (userId, _) = authAndDevice(call) ?: return@post
+            if (!rateLimit(call, "CHAT_REQUESTS_USER", userId.toString(), 60L, 40)) return@post
+            val convId = runCatching { UUID.fromString(call.parameters["conversationId"]) }.getOrNull() ?: run {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_CONVERSATION", "Invalid chat."))
+                return@post
+            }
+            val result = chatDb.deleteMessageRequest(userId, convId)
+            if (!result.success) {
+                call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Request unavailable."))
+                return@post
+            }
+            val resolvedEvt = buildJsonObject {
+                put("event", "message_request_resolved")
+                put("conversationId", convId.toString())
+                put("action", "deleted")
+                put("pendingRequestCount", result.remainingPendingCount)
+            }.toString()
+            chatHub.sendToUser(userId, resolvedEvt)
+            call.respond(HttpStatusCode.OK, PendingRequestCountResponse(result.remainingPendingCount))
+        }
+
+        post("/requests/{conversationId}/block") {
+            val (userId, _) = authAndDevice(call) ?: return@post
+            if (!rateLimit(call, "CHAT_REQUESTS_USER", userId.toString(), 60L, 30)) return@post
+            val convId = runCatching { UUID.fromString(call.parameters["conversationId"]) }.getOrNull() ?: run {
+                call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_CONVERSATION", "Invalid chat."))
+                return@post
+            }
+            val result = chatDb.blockMessageRequest(userId, convId)
+            if (!result.success) {
+                call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Request unavailable."))
+                return@post
+            }
+            val resolvedEvt = buildJsonObject {
+                put("event", "message_request_resolved")
+                put("conversationId", convId.toString())
+                put("action", "blocked")
+                put("pendingRequestCount", result.remainingPendingCount)
+            }.toString()
+            chatHub.sendToUser(userId, resolvedEvt)
+            call.respond(HttpStatusCode.OK, PendingRequestCountResponse(result.remainingPendingCount))
+        }
+
         get {
             val (userId, deviceId) = authAndDevice(call) ?: return@get
             if (!rateLimit(call, "CHAT_LIST_USER", userId.toString(), 60L, 60)) return@get
-            val items = chatDb.listConversations(userId, deviceId).map { c ->
-                val signed = c.peerAvatarKey?.let { avatarUrlSigner.signAvatarUrl(publicBaseUrl, it)?.url }
-                ConversationSummaryWireDto(
-                    conversationId = c.conversationId.toString(),
-                    peerUserId = c.peerUserId.toString(),
-                    peerDisplayName = c.peerDisplayName,
-                    peerUsername = c.peerUsername,
-                    peerAvatarUrl = signed,
-                    peerNickname = c.peerNickname,
-                    peerOnline = !c.isBlockedByViewer && !c.isBlockedByPeer && chatHub.isUserOnline(c.peerUserId),
-                    peerLastActiveAtEpochMs = if (c.isBlockedByViewer || c.isBlockedByPeer) 0L else c.peerLastActiveAtEpochMs,
-                    isBlockedByViewer = c.isBlockedByViewer,
-                    isBlockedByPeer = c.isBlockedByPeer,
-                    isMuted = c.isMuted,
-                    disappearingTtlSec = c.disappearingTtlSec,
-                    unreadCount = c.unreadCount,
-                    lastMessageId = c.lastMessageId?.toString(),
-                    lastMessageAtEpochMs = c.lastMessageAtEpochMs,
-                    lastMessageContentKind = c.lastMessageContentKind,
-                    lastMessageIsViewOnce = c.lastMessageIsViewOnce,
-                    lastMessageSenderId = c.lastMessageSenderId?.toString()
-                )
-            }
-            call.respond(HttpStatusCode.OK, ConversationsListResponse(items))
+            val (records, pendingCount) = chatDb.listConversations(userId, deviceId)
+            val items = records.map { it.toSummaryWireDto(chatHub, publicBaseUrl, avatarUrlSigner) }
+            call.respond(HttpStatusCode.OK, ConversationsListResponse(items, pendingCount))
         }
 
         post("/conversations") {
@@ -375,6 +528,15 @@ fun Routing.installChatRoutes(
                     chatLogger.warn("request_id={} event=chat_send_recipient_unavailable actor={} recipient={}", call.callId.orEmpty(), userId, recipientId)
                     call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Recipient unavailable."))
                 }
+                is SendMessageResult.MessagingRestricted -> {
+                    val code = when (result.reason) {
+                        "NOBODY" -> "MESSAGING_DISABLED"
+                        "FRIENDS" -> "MESSAGING_FRIENDS_ONLY"
+                        else -> "MESSAGE_DECLINED"
+                    }
+                    chatLogger.info("request_id={} event=chat_send_restricted reason={} actor={} recipient={}", call.callId.orEmpty(), result.reason, userId, recipientId)
+                    call.respond(HttpStatusCode.Forbidden, ApiErrorResponse(code, "Message not allowed."))
+                }
                 is SendMessageResult.Stored -> {
                     val wireList = result.messages.map { it.toWireDto() }
                     for (env in wireList) {
@@ -391,9 +553,20 @@ fun Routing.installChatRoutes(
                             if (env.replyToId != null) put("replyToId", env.replyToId)
                             put("isViewOnce", env.isViewOnce)
                             put("serverTsEpochMs", env.serverTsEpochMs)
+                            put("requestStatus", result.requestStatus)
                         }.toString()
                         chatHub.sendToDevice(recipientId, env.recipientDeviceId, push)
-                        pushDispatcher?.dispatchChatEnvelopeAsync(env)
+                        if (!result.isPendingRequestForRecipient) {
+                            pushDispatcher?.dispatchChatEnvelopeAsync(env)
+                        }
+                    }
+                    if (result.isPendingRequestForRecipient) {
+                        val reqEvt = buildJsonObject {
+                            put("event", "message_request")
+                            put("conversationId", result.conversationId.toString())
+                            put("pendingRequestCount", chatDb.getPendingRequestCount(recipientId))
+                        }.toString()
+                        chatHub.sendToUser(recipientId, reqEvt)
                     }
                     call.respond(HttpStatusCode.OK, SendMessagesResponse(result.conversationId.toString(), wireList))
                 }
@@ -419,7 +592,33 @@ fun Routing.installChatRoutes(
             val (userId, _) = authAndDevice(call) ?: return@post
             val convId = runCatching { UUID.fromString(call.parameters["conversationId"]) }.getOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
             val body = call.receive<MarkReadRequest>()
-            chatDb.markConversationRead(userId, convId, body.readUpToEpochMs)
+            val outcome = chatDb.markConversationRead(userId, convId, body.readUpToEpochMs)
+            if (outcome.allowedToNotifyPeer && outcome.peerUserId != null) {
+                val evt = buildJsonObject {
+                    put("event", "read_receipt")
+                    put("conversationId", convId.toString())
+                    put("readerId", userId.toString())
+                    put("readUpToEpochMs", body.readUpToEpochMs)
+                }.toString()
+                chatHub.sendToUser(outcome.peerUserId, evt)
+            }
+            call.respond(HttpStatusCode.NoContent)
+        }
+
+        post("/{conversationId}/delivered") {
+            val (userId, _) = authAndDevice(call) ?: return@post
+            val convId = runCatching { UUID.fromString(call.parameters["conversationId"]) }.getOrNull() ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val body = call.receive<MarkDeliveredRequest>()
+            val outcome = chatDb.markConversationDelivered(userId, convId, body.deliveredUpToEpochMs)
+            if (outcome.allowedToNotifyPeer && outcome.peerUserId != null) {
+                val evt = buildJsonObject {
+                    put("event", "delivery_receipt")
+                    put("conversationId", convId.toString())
+                    put("recipientId", userId.toString())
+                    put("deliveredUpToEpochMs", body.deliveredUpToEpochMs)
+                }.toString()
+                chatHub.sendToUser(outcome.peerUserId, evt)
+            }
             call.respond(HttpStatusCode.NoContent)
         }
 
@@ -570,12 +769,14 @@ fun Routing.installChatRoutes(
                             "typing" -> {
                                 val targetId = UUID.fromString(obj["recipientUserId"]?.jsonPrimitive?.content.orEmpty())
                                 val isTyping = obj["isTyping"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: true
-                                val payload = buildJsonObject {
-                                    put("event", "typing")
-                                    put("senderId", userId.toString())
-                                    put("isTyping", isTyping)
-                                }.toString()
-                                chatHub.sendToUser(targetId, payload)
+                                if (chatDb.canForwardTyping(userId, targetId)) {
+                                    val payload = buildJsonObject {
+                                        put("event", "typing")
+                                        put("senderId", userId.toString())
+                                        put("isTyping", isTyping)
+                                    }.toString()
+                                    chatHub.sendToUser(targetId, payload)
+                                }
                             }
                             "ping" -> send(Frame.Text("""{"event":"pong"}"""))
                         }
@@ -605,3 +806,61 @@ private fun ChatMessageEnvelopeRecord.toWireDto() = ChatMessageWireDto(
     expiresAtEpochMs = expiresAtEpochMs,
     serverTsEpochMs = serverTsEpochMs
 )
+
+private fun ChatPrivacyRecord.toWireDto() = ChatPrivacyWireDto(
+    readReceipts = readReceipts,
+    deliveryStatus = deliveryStatus,
+    typingIndicators = typingIndicators,
+    whoCanScreenshot = whoCanScreenshot,
+    whoCanShareChats = whoCanShareChats,
+    whoCanSaveMedia = whoCanSaveMedia,
+    whoCanCopyMessage = whoCanCopyMessage,
+    onlineIndicators = onlineIndicators,
+    lastSeen = lastSeen,
+    whoCanMessage = whoCanMessage
+)
+
+private fun EffectiveChatPrivacyRecord.toWireDto() = EffectiveChatPrivacyWireDto(
+    showReadReceipts = showReadReceipts,
+    showDeliveryStatus = showDeliveryStatus,
+    showTyping = showTyping,
+    canScreenshot = canScreenshot,
+    canShareChats = canShareChats,
+    canSaveMedia = canSaveMedia,
+    canCopyMessage = canCopyMessage,
+    showOnline = showOnline,
+    showLastSeen = showLastSeen
+)
+
+private fun ChatConversationSummaryRecord.toSummaryWireDto(
+    chatHub: ChatWebSocketHub,
+    publicBaseUrl: String,
+    avatarUrlSigner: AvatarUrlSigner
+): ConversationSummaryWireDto {
+    val signed = peerAvatarKey?.let { avatarUrlSigner.signAvatarUrl(publicBaseUrl, it)?.url }
+    return ConversationSummaryWireDto(
+        conversationId = conversationId.toString(),
+        peerUserId = peerUserId.toString(),
+        peerDisplayName = peerDisplayName,
+        peerUsername = peerUsername,
+        peerAvatarUrl = signed,
+        peerNickname = peerNickname,
+        peerOnline = effectivePrivacy.showOnline && chatHub.isUserOnline(peerUserId),
+        peerLastActiveAtEpochMs = if (effectivePrivacy.showLastSeen) peerLastActiveAtEpochMs else 0L,
+        isBlockedByViewer = isBlockedByViewer,
+        isBlockedByPeer = isBlockedByPeer,
+        isMuted = isMuted,
+        disappearingTtlSec = disappearingTtlSec,
+        unreadCount = unreadCount,
+        lastMessageId = lastMessageId?.toString(),
+        lastMessageAtEpochMs = lastMessageAtEpochMs,
+        lastMessageContentKind = lastMessageContentKind,
+        lastMessageIsViewOnce = lastMessageIsViewOnce,
+        lastMessageSenderId = lastMessageSenderId?.toString(),
+        requestStatus = requestStatus,
+        requestedById = requestedById?.toString(),
+        peerLastReadAtEpochMs = if (effectivePrivacy.showReadReceipts) peerLastReadAtEpochMs else 0L,
+        peerLastDeliveredAtEpochMs = if (effectivePrivacy.showDeliveryStatus) peerLastDeliveredAtEpochMs else 0L,
+        effectivePrivacy = effectivePrivacy.toWireDto()
+    )
+}

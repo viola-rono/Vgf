@@ -64,8 +64,11 @@ struct MainHomeView: View {
     @State private var profileStack: [UserProfileRoute] = []
     @State private var ownerSocialListKind: SocialListKind?
     @StateObject private var chatsStore = ChatsStore()
+    @StateObject private var storiesStore = StoriesStore()
     @ObservedObject private var pushManager = TelefamPushManager.shared
     @State private var activeChat: ChatConversationItem?
+    @State private var showStoryCreator = false
+    @State private var activeStoryGroupIndex: Int?
 
     init(
         authClient: TelefamAuthClient,
@@ -249,9 +252,45 @@ struct MainHomeView: View {
                             activeChat = nil
                             profileStack.removeAll()
                             chatsStore.wipeForLogout()
+                            storiesStore.wipeForLogout()
                             onSignOut()
                         }
                     )
+                } else if selectedTab == .home && headerDestination == nil {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            StoryCardsRailView(
+                                store: storiesStore,
+                                ownerAvatar: profileAvatar,
+                                onCreateStory: { showStoryCreator = true },
+                                onOpenStory: { group in
+                                    let ranked = storiesStore.rankedHomeStories
+                                    if let idx = ranked.firstIndex(where: { $0.storyId == group.storyId }) {
+                                        activeStoryGroupIndex = idx
+                                    }
+                                }
+                            )
+                            Rectangle().fill(dividerColor).frame(height: 1)
+                            VStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.telefamRed.opacity(scheme == .dark ? 0.12 : 0.08))
+                                        .frame(width: 60, height: 60)
+                                    Image(systemName: "house")
+                                        .font(.system(size: 24, weight: .medium))
+                                        .foregroundColor(.telefamRed)
+                                }
+                                Text("Home")
+                                    .font(.inter(18, weight: .bold))
+                                    .foregroundColor(.primary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 64)
+                        }
+                    }
+                    .refreshable {
+                        await storiesStore.refreshFeed(authClient: authClient)
+                    }
                 } else {
                     // Clean Coming Soon state — zero fake posts, stories, or counts
                     Spacer()
@@ -462,11 +501,50 @@ struct MainHomeView: View {
                 }
             )
         }
+        .fullScreenCover(isPresented: $showStoryCreator) {
+            StoryCreatorView(
+                authClient: authClient,
+                store: storiesStore,
+                onClose: { showStoryCreator = false }
+            )
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { activeStoryGroupIndex != nil },
+                set: { if !$0 { activeStoryGroupIndex = nil } }
+            )
+        ) {
+            if let idx = activeStoryGroupIndex {
+                StoryViewerView(
+                    authClient: authClient,
+                    store: storiesStore,
+                    storyGroups: storiesStore.rankedHomeStories,
+                    groupIndex: idx,
+                    ownerUserId: ownerUserId,
+                    ownerAvatar: profileAvatar,
+                    onReplyToInbox: { group, _, replyText in
+                        Task {
+                            if let convId = await chatsStore.ensureConversation(peerUserId: group.ownerId) {
+                                let name = group.ownerDisplayName.isEmpty ? group.ownerUsername : group.ownerDisplayName
+                                await chatsStore.sendText(
+                                    conversationId: convId,
+                                    peerUserId: group.ownerId,
+                                    text: replyText,
+                                    replySnippet: "Story • \(name)"
+                                )
+                            }
+                        }
+                    },
+                    onClose: { activeStoryGroupIndex = nil }
+                )
+            }
+        }
         .task {
             authClient.startRealtimeStream()
             chatsStore.attach(authClient: authClient, ownerUserId: ownerUserId)
             pushManager.attach(authClient: authClient, chatsStore: chatsStore, ownerUserId: ownerUserId)
             pushManager.requestAuthorizationAfterSignIn(ownerUserId: ownerUserId)
+            await storiesStore.refreshFeed(authClient: authClient)
         }
         .onChange(of: pushManager.pendingConversationDeepLink) { convId in
             guard let convId, !convId.isEmpty else { return }

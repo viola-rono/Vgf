@@ -88,6 +88,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import com.telefam.forrum.data.chat.ChatMessageEntity
+import com.telefam.forrum.data.chat.ChatPrivacyUiHelpers
 import com.telefam.forrum.data.chat.PinBackupCrypto
 import com.telefam.forrum.data.chat.QrCodeHelper
 import com.telefam.forrum.data.chat.SafetyNumberInfo
@@ -548,12 +549,15 @@ private fun QrCameraScanner(onCodeDetected: (String) -> Unit) {
 fun ChatsSettingsScreen(
     themeMode: ThemeMode,
     chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
+    pendingRequestCount: Int = 0,
     notificationPreferences: NotificationPreferences,
     isSigningOut: Boolean,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onSelectChatTheme: (ChatThemeId) -> Unit = {},
     onUpdateNotificationPreferences: (NotificationPreferences) -> Unit,
     onBack: () -> Unit,
+    onOpenMessageRequests: () -> Unit = {},
+    onOpenPrivacy: () -> Unit = {},
     onOpenPinBackup: () -> Unit,
     onOpenLinkedDevices: () -> Unit,
     onLogout: () -> Unit,
@@ -607,6 +611,14 @@ fun ChatsSettingsScreen(
                     onSelectTheme = onSelectChatTheme
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+                SettingsRow(
+                    icon = LucideIcons.Inbox,
+                    title = "Message Requests",
+                    badge = null,
+                    countBadge = pendingRequestCount,
+                    testTag = "settings_message_requests_row",
+                    onClick = onOpenMessageRequests
+                )
                 SettingsRow(icon = LucideIcons.KeyRound, title = "Backup PIN", badge = null, onClick = onOpenPinBackup)
                 SettingsRow(icon = LucideIcons.QrCode, title = "Linked Devices", badge = null, onClick = onOpenLinkedDevices)
                 NotificationsSettingsSection(
@@ -628,7 +640,13 @@ fun ChatsSettingsScreen(
                             }
                     }
                 )
-                SettingsRow(icon = LucideIcons.Lock, title = "Privacy", badge = "Coming Soon", onClick = onComingSoon)
+                SettingsRow(
+                    icon = LucideIcons.Lock,
+                    title = "Privacy",
+                    badge = null,
+                    testTag = "settings_privacy_row",
+                    onClick = onOpenPrivacy
+                )
                 SettingsRow(icon = LucideIcons.FolderOpen, title = "Storage", badge = "Coming Soon", onClick = onComingSoon)
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(
@@ -928,14 +946,18 @@ private fun SettingsRow(
     icon: ImageVector,
     title: String,
     badge: String?,
+    countBadge: Int = 0,
+    testTag: String? = null,
     onClick: () -> Unit
 ) {
+    val countText = ChatPrivacyUiHelpers.formatBadgeCount(countBadge)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 58.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .let { if (testTag != null) it.testTag(testTag) else it },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -946,7 +968,24 @@ private fun SettingsRow(
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.weight(1f)
         )
-        if (badge != null) {
+        if (countText != null) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 22.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(TelefamRed)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = countText,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Icon(LucideIcons.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+        } else if (badge != null) {
             Text(badge, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             Icon(LucideIcons.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))

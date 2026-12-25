@@ -13,9 +13,9 @@ class SchemaRlsConsistencyTest {
     }
 
     @Test
-    fun `repair migration allows every rate limit scope used by backend routes`() {
+    fun `repair privacy and stories migrations allow every rate limit scope used by backend routes`() {
         val root = resolveBackendRoot()
-        val migration = File(root, "migrations/012_schema_rls_grants_and_media_repair.sql").readText()
+        val migration = File(root, "migrations/014_stories_and_media_pipeline.sql").readText()
         val srcRoot = File(root, "src/main/kotlin")
 
         val scopeRegex = Regex(""""([A-Z0-9_]+_(?:USER|IP|DEVICE))"""")
@@ -32,15 +32,25 @@ class SchemaRlsConsistencyTest {
         assertTrue(usedScopes.contains("CHAT_ENVELOPE_USER"))
         assertTrue(usedScopes.contains("PUSH_TOKEN_USER"))
         assertTrue(usedScopes.contains("PUSH_PREFS_USER"))
+        assertTrue(usedScopes.contains("CHAT_PRIVACY_USER"))
+        assertTrue(usedScopes.contains("CHAT_REQUESTS_USER"))
+        assertTrue(usedScopes.contains("STORIES_FEED_USER"))
+        assertTrue(usedScopes.contains("STORIES_CREATE_USER"))
+        assertTrue(usedScopes.contains("STORIES_UPLOAD_USER"))
+        assertTrue(usedScopes.contains("STORIES_ENGAGE_USER"))
+        assertTrue(usedScopes.contains("STORIES_MUSIC_USER"))
+        assertTrue(usedScopes.contains("STORIES_METRICS_USER"))
 
         val missing = usedScopes.filterNot { migration.contains("'$it'") }
-        assertTrue(missing.isEmpty(), "Missing rate-limit scopes in 012 migration: $missing")
+        assertTrue(missing.isEmpty(), "Missing rate-limit scopes in 014 migration: $missing")
     }
 
     @Test
-    fun `repair migration enables force rls and grants for all social chat push and media tables`() {
+    fun `migrations enable force rls and grants for all social chat push media privacy and story tables`() {
         val root = resolveBackendRoot()
-        val migration = File(root, "migrations/012_schema_rls_grants_and_media_repair.sql").readText()
+        val migration = File(root, "migrations/012_schema_rls_grants_and_media_repair.sql").readText() + "\n" +
+            File(root, "migrations/013_chat_privacy_and_message_requests.sql").readText() + "\n" +
+            File(root, "migrations/014_stories_and_media_pipeline.sql").readText()
 
         val requiredTables = listOf(
             "user_nicknames",
@@ -54,7 +64,18 @@ class SchemaRlsConsistencyTest {
             "chat_device_link_sessions",
             "user_push_tokens",
             "user_notification_preferences",
-            "media_blobs"
+            "media_blobs",
+            "user_chat_privacy",
+            "stories",
+            "story_items",
+            "story_custom_audience",
+            "story_views",
+            "story_likes",
+            "story_mutes",
+            "story_reports",
+            "story_processing_jobs",
+            "story_media_fingerprints",
+            "story_moderation_events"
         )
 
         for (table in requiredTables) {

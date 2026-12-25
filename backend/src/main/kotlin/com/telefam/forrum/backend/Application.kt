@@ -44,6 +44,10 @@ import com.telefam.forrum.backend.sms.WebhookSmsGatewayAdapter
 import com.telefam.forrum.backend.social.ReportReason
 import com.telefam.forrum.backend.social.SocialSafetyValidator
 import com.telefam.forrum.backend.social.SocialValidationResult
+import com.telefam.forrum.backend.stories.StoryDatabase
+import com.telefam.forrum.backend.stories.StoryProcessingWorker
+import com.telefam.forrum.backend.stories.StoryStorageService
+import com.telefam.forrum.backend.stories.installStoryRoutes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -1836,6 +1840,24 @@ fun Application.configureTelefamAuthServer(
             publicBaseUrl = config.publicBaseUrl,
             avatarUrlSigner = avatarUrlSigner,
             pushDispatcher = pushDispatcher
+        )
+
+        val storyStorage = StoryStorageService(config)
+        val storyDb = StoryDatabase(database)
+        val storyWorker = StoryProcessingWorker(
+            config = config,
+            storyDb = storyDb,
+            storage = storyStorage
+        )
+        storyWorker.start()
+        installStoryRoutes(
+            authDb = database,
+            storyDb = storyDb,
+            storage = storyStorage,
+            jwtService = jwtService,
+            crypto = crypto,
+            publicBaseUrl = config.publicBaseUrl,
+            avatarUrlSigner = avatarUrlSigner
         )
     }
 }

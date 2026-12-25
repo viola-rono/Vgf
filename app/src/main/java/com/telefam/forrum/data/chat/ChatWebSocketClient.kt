@@ -142,6 +142,49 @@ class ChatWebSocketClient(
                 "view_once_consumed" -> {
                     _events.tryEmit(ChatRealtimeEvent.ViewOnceConsumed(obj.getString("messageId")))
                 }
+                "message_request" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageRequest(
+                            conversationId = obj.getString("conversationId"),
+                            pendingRequestCount = obj.optInt("pendingRequestCount", 0)
+                        )
+                    )
+                }
+                "message_request_resolved" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageRequestResolved(
+                            conversationId = obj.getString("conversationId"),
+                            action = obj.optString("action", ""),
+                            pendingRequestCount = obj.optInt("pendingRequestCount", 0)
+                        )
+                    )
+                }
+                "request_accepted" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.RequestAccepted(
+                            conversationId = obj.getString("conversationId"),
+                            peerUserId = obj.optString("peerUserId", "")
+                        )
+                    )
+                }
+                "read_receipt" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.ReadReceipt(
+                            conversationId = obj.getString("conversationId"),
+                            readerId = obj.optString("readerId", ""),
+                            readUpToEpochMs = obj.optLong("readUpToEpochMs", 0L)
+                        )
+                    )
+                }
+                "delivery_receipt" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.DeliveryReceipt(
+                            conversationId = obj.getString("conversationId"),
+                            recipientId = obj.optString("recipientId", ""),
+                            deliveredUpToEpochMs = obj.optLong("deliveredUpToEpochMs", 0L)
+                        )
+                    )
+                }
             }
         }
     }

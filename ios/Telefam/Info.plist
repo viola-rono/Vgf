@@ -31,9 +31,11 @@
         <string>com.telefam.forrum.app.refresh</string>
     </array>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Telefam uses the microphone to record voice messages in encrypted chats.</string>
+    <string>Telefam uses the microphone to record voice messages and story videos.</string>
     <key>NSCameraUsageDescription</key>
-    <string>Telefam uses the camera to scan QR codes for linking devices.</string>
+    <string>Telefam uses the camera to capture stories and scan QR codes for linking devices.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Telefam uses your photo library to upload photos and videos to stories.</string>
     <key>UILaunchScreen</key>
     <dict/>
 </dict>
