@@ -69,6 +69,8 @@ struct MainHomeView: View {
     @State private var activeChat: ChatConversationItem?
     @State private var showStoryCreator = false
     @State private var activeStoryGroupIndex: Int?
+    @State private var activeStoryViewerSnapshot: [StoryGroupDTO] = []
+    @State private var moderationModalGroup: StoryGroupDTO?
 
     init(
         authClient: TelefamAuthClient,
@@ -266,8 +268,12 @@ struct MainHomeView: View {
                                 onOpenStory: { group in
                                     let ranked = storiesStore.rankedHomeStories
                                     if let idx = ranked.firstIndex(where: { $0.storyId == group.storyId }) {
+                                        activeStoryViewerSnapshot = ranked
                                         activeStoryGroupIndex = idx
                                     }
+                                },
+                                onOpenModerationModal: { flagged in
+                                    moderationModalGroup = flagged
                                 }
                             )
                             Rectangle().fill(dividerColor).frame(height: 1)
@@ -510,15 +516,15 @@ struct MainHomeView: View {
         }
         .fullScreenCover(
             isPresented: Binding(
-                get: { activeStoryGroupIndex != nil },
-                set: { if !$0 { activeStoryGroupIndex = nil } }
+                get: { activeStoryGroupIndex != nil && !activeStoryViewerSnapshot.isEmpty },
+                set: { if !$0 { activeStoryGroupIndex = nil; activeStoryViewerSnapshot = [] } }
             )
         ) {
-            if let idx = activeStoryGroupIndex {
+            if let idx = activeStoryGroupIndex, !activeStoryViewerSnapshot.isEmpty {
                 StoryViewerView(
                     authClient: authClient,
                     store: storiesStore,
-                    storyGroups: storiesStore.rankedHomeStories,
+                    storyGroups: activeStoryViewerSnapshot,
                     groupIndex: idx,
                     ownerUserId: ownerUserId,
                     ownerAvatar: profileAvatar,
@@ -535,9 +541,23 @@ struct MainHomeView: View {
                             }
                         }
                     },
-                    onClose: { activeStoryGroupIndex = nil }
+                    onClose: {
+                        activeStoryGroupIndex = nil
+                        activeStoryViewerSnapshot = []
+                    }
                 )
             }
+        }
+        .sheet(item: $moderationModalGroup) { flagged in
+            StoryModerationSheetView(
+                group: flagged,
+                onSubmitAppeal: { storyId, note in
+                    await storiesStore.submitAppeal(authClient: authClient, storyId: storyId, note: note)
+                },
+                onDeleteStory: { storyId in
+                    await storiesStore.deleteStory(authClient: authClient, storyId: storyId)
+                }
+            )
         }
         .task {
             authClient.startRealtimeStream()

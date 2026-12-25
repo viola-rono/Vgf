@@ -42,7 +42,10 @@ class StoryRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val cacheFile = File(context.filesDir, "stories_feed_cache.json")
+    private val etagFile = File(context.filesDir, "stories_feed_etag.txt")
     private val uploadStagingDir = File(context.filesDir, "story_upload_staging").apply { mkdirs() }
+    @Volatile
+    private var lastFeedEtag: String? = null
 
     private val _allStories = MutableStateFlow<List<StoryGroupModel>>(emptyList())
     val allStories: StateFlow<List<StoryGroupModel>> = _allStories.asStateFlow()
@@ -61,11 +64,13 @@ class StoryRepository(
     }
 
     suspend fun loadFromCache() = withContext(Dispatchers.IO) {
+        runCatching { if (etagFile.exists()) lastFeedEtag = etagFile.readText().trim().takeIf { it.isNotEmpty() } }
         if (!cacheFile.exists()) return@withContext
         runCatching {
             val parsed = feedAdapter.fromJson(cacheFile.readText())
             if (parsed != null) {
                 _allStories.value = parsed.items
+                scope.launch { StoryMediaCache.prefetchStories(context, parsed.items) }
             }
         }
     }
@@ -73,10 +78,31 @@ class StoryRepository(
     suspend fun refreshFeed(includeSeen: Boolean = true): Result<List<StoryGroupModel>> = withContext(Dispatchers.IO) {
         _isRefreshing.value = true
         try {
-            val resp = apiClient.storyApi.getFeed(includeSeen = includeSeen)
-            _allStories.value = resp.items
+            val httpResp = apiClient.storyApi.getFeed(includeSeen = includeSeen, ifNoneMatch = lastFeedEtag)
+            if (httpResp.code() == 304) {
+                scope.launch { StoryMediaCache.prefetchStories(context, _allStories.value) }
+                return@withContext Result.success(_allStories.value)
+            }
+            if (!httpResp.isSuccessful) {
+                return@withContext Result.failure(IllegalStateException("HTTP ${httpResp.code()}"))
+            }
+            val resp = httpResp.body() ?: return@withContext Result.success(_allStories.value)
+            httpResp.headers()["ETag"]?.trim()?.takeIf { it.isNotEmpty() }?.let { etag ->
+                lastFeedEtag = etag
+                runCatching { etagFile.writeText(etag) }
+            }
+            val activeLocal = _allStories.value.filter { it.isLocalOptimistic }.takeIf {
+                val st = _uploadState.value?.state
+                st == StoryUploadState.UPLOADING || st == StoryUploadState.PROCESSING
+            }.orEmpty()
+            _allStories.value = if (activeLocal.isNotEmpty()) {
+                activeLocal + resp.items.filterNot { it.isLocalOptimistic }
+            } else {
+                resp.items
+            }
             runCatching { cacheFile.writeText(feedAdapter.toJson(resp)) }
-            Result.success(resp.items)
+            scope.launch { StoryMediaCache.prefetchStories(context, _allStories.value) }
+            Result.success(_allStories.value)
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
@@ -107,10 +133,77 @@ class StoryRepository(
         linkUrl: String?,
         linkLabel: String?,
         musicTrack: StoryMusicTrack?,
-        customAudienceIds: List<String>
+        customAudienceIds: List<String>,
+        ownerId: String = "me",
+        ownerDisplayName: String = "You",
+        ownerUsername: String = "you",
+        ownerAvatarUrl: String? = null
     ): String {
         val workTag = "story_upload_${UUID.randomUUID()}"
+        val localStoryId = "local_$workTag"
         val coverUri = slides.firstOrNull { !it.localUri.isNullOrBlank() }?.localUri
+        val nowMs = System.currentTimeMillis()
+
+        // Insert optimistic local owner story IMMEDIATELY so the owner can view it with zero wait
+        val optimisticItems = slides.mapIndexed { idx, slide ->
+            val kind = when (slide.mode) {
+                StoryMode.TEXT -> "TEXT"
+                StoryMode.VIDEOS -> "VIDEO"
+                else -> if (slide.mimeType.startsWith("video/")) "VIDEO" else "PHOTO"
+            }
+            StoryItemModel(
+                id = "${localStoryId}_$idx",
+                storyId = localStoryId,
+                sortOrder = idx,
+                mediaKind = kind,
+                naturalWidth = slide.naturalWidth,
+                naturalHeight = slide.naturalHeight,
+                durationMs = slide.durationMs,
+                trimStartMs = slide.trimStartMs,
+                trimEndMs = slide.trimEndMs,
+                mediaUrl = slide.localUri,
+                thumbnailUrl = if (kind == "PHOTO") slide.localUri else null,
+                textBody = slide.textBody.takeIf { it.isNotBlank() },
+                textBgId = slide.textBgId,
+                textColorHex = slide.textColorHex,
+                textFontId = slide.textFontId,
+                overlaysJson = encodeOverlays(slide.overlays),
+                processingState = "UPLOADING",
+                isViewed = false,
+                createdAtEpochMs = nowMs
+            )
+        }
+        val optimisticGroup = StoryGroupModel(
+            storyId = localStoryId,
+            ownerId = ownerId,
+            ownerDisplayName = ownerDisplayName.ifBlank { "You" },
+            ownerUsername = ownerUsername.ifBlank { "you" },
+            ownerAvatarUrl = ownerAvatarUrl,
+            ownerOnline = true,
+            isOwner = true,
+            isMutualFriend = false,
+            isFollowing = false,
+            visibility = visibility.wire,
+            expiresHours = expiresHours,
+            status = "UPLOADING",
+            aiLabeled = aiLabeled,
+            locationLabel = locationLabel?.trim()?.takeIf { it.isNotBlank() },
+            linkUrl = linkUrl?.trim()?.takeIf { StoryCatalog.isValidHttpsLink(it) },
+            linkLabel = linkLabel?.trim()?.takeIf { it.isNotBlank() },
+            musicTitle = musicTrack?.title,
+            musicArtist = musicTrack?.artist,
+            musicPreviewUrl = musicTrack?.previewUrl,
+            musicArtworkUrl = musicTrack?.artworkUrl,
+            createdAtEpochMs = nowMs,
+            expiresAtEpochMs = nowMs + expiresHours * 3_600_000L,
+            allViewed = false,
+            firstUnseenIndex = 0,
+            customAudienceIds = customAudienceIds,
+            isLocalOptimistic = true,
+            items = optimisticItems
+        )
+        _allStories.value = listOf(optimisticGroup) + _allStories.value.filterNot { it.isLocalOptimistic }
+
         _uploadState.value = StoryUploadProgress(
             workId = workTag,
             state = StoryUploadState.UPLOADING,
@@ -232,8 +325,9 @@ class StoryRepository(
     }
 
     suspend fun markViewed(itemId: String) {
-        // Optimistic local state update so card immediately switches to next unseen thumbnail
-        _allStories.value = _allStories.value.map { group ->
+        if (itemId.startsWith("local_")) return
+        // Optimistic local state update so Home card immediately switches to next unseen thumbnail
+        val updated = _allStories.value.map { group ->
             if (group.items.none { it.id == itemId }) group
             else {
                 val updatedItems = group.items.map { if (it.id == itemId) it.copy(isViewed = true) else it }
@@ -245,7 +339,21 @@ class StoryRepository(
                 )
             }
         }
-        runCatching { apiClient.storyApi.recordView(itemId) }
+        _allStories.value = updated
+        withContext(Dispatchers.IO) {
+            runCatching { cacheFile.writeText(feedAdapter.toJson(StoryFeedResponse(updated.filterNot { it.isLocalOptimistic }))) }
+            runCatching { apiClient.storyApi.recordView(itemId) }
+        }
+    }
+
+    suspend fun submitAppeal(storyId: String, note: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val res = apiClient.storyApi.submitAppeal(storyId, StoryAppealRequest(note.trim().take(500)))
+            _allStories.value = _allStories.value.map { group ->
+                if (group.storyId == storyId) group.copy(appealStatus = res.status) else group
+            }
+            res.status
+        }
     }
 
     suspend fun toggleLike(itemId: String): Result<StoryLikeToggleResponse> = withContext(Dispatchers.IO) {
@@ -282,6 +390,11 @@ class StoryRepository(
         }
 
     suspend fun deleteStory(storyId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        if (storyId.startsWith("local_")) {
+            _allStories.value = _allStories.value.filterNot { it.storyId == storyId }
+            _uploadState.value = null
+            return@withContext Result.success(Unit)
+        }
         runCatching {
             apiClient.storyApi.deleteStory(storyId)
             _allStories.value = _allStories.value.filterNot { it.storyId == storyId }
@@ -313,6 +426,9 @@ class StoryRepository(
         _allStories.value = emptyList()
         _uploadState.value = null
         _mutualFriends.value = emptyList()
+        lastFeedEtag = null
         runCatching { cacheFile.delete() }
+        runCatching { etagFile.delete() }
+        StoryMediaCache.clearAll(context)
     }
 }

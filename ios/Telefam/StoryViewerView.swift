@@ -24,6 +24,11 @@ struct StoryViewerView: View {
     @State private var audienceTitle: String?
     @State private var audienceList: [StoryAudienceMemberDTO] = []
     @State private var showEditPrivacy = false
+    @State private var showModerationSheet = false
+    @State private var isVideoFrameReady = false
+    @State private var usingAudioFallback = false
+    @State private var showDelayedSpinner = false
+    @State private var bufferingStartedAt: Date?
 
     private let timer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
 
@@ -32,7 +37,7 @@ struct StoryViewerView: View {
         guard let g = group, g.items.indices.contains(itemIndex) else { return nil }
         return g.items[itemIndex]
     }
-    private var isPaused: Bool { isHoldingPause || audienceTitle != nil || showEditPrivacy || !replyText.isEmpty }
+    private var isPaused: Bool { isHoldingPause || audienceTitle != nil || showEditPrivacy || showModerationSheet || !replyText.isEmpty }
 
     var body: some View {
         ZStack {
@@ -43,13 +48,20 @@ struct StoryViewerView: View {
                     let bg = StoryCatalog.background(for: item.textBgId)
                     LinearGradient(colors: [bg.start, bg.end], startPoint: .topLeading, endPoint: .bottomTrailing)
                         .ignoresSafeArea()
-                } else if let bgUrl = (item.thumbnailUrl ?? item.mediaUrl).flatMap(URL.init(string:)) {
+                } else if let bgUrl = (item.mediaKind == "VIDEO" ? item.thumbnailUrl : (item.thumbnailUrl ?? item.mediaUrl)).flatMap(URL.init(string:)) {
                     AsyncImage(url: bgUrl) { p in
                         if let img = p.image { img.resizable().scaledToFill() }
                     }
                     .blur(radius: 30)
                     .ignoresSafeArea()
                     Color.black.opacity(0.38).ignoresSafeArea()
+                } else {
+                    LinearGradient(
+                        colors: [Color(red: 0.12, green: 0.12, blue: 0.17), Color(red: 0.05, green: 0.05, blue: 0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
                 }
 
                 // Centered ratio-adaptive media
@@ -61,9 +73,51 @@ struct StoryViewerView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
                     } else if item.mediaKind == "VIDEO", let videoPlayer {
-                        VideoPlayer(player: videoPlayer)
-                            .disabled(true)
-                            .aspectRatio(item.aspectRatio, contentMode: .fit)
+                        ZStack {
+                            VideoPlayer(player: videoPlayer)
+                                .disabled(true)
+                            if usingAudioFallback || !isVideoFrameReady {
+                                if let thumb = item.thumbnailUrl.flatMap(URL.init(string:)) {
+                                    AsyncImage(url: thumb) { p in
+                                        if let img = p.image { img.resizable().scaledToFit() }
+                                    }
+                                    .transition(.opacity)
+                                } else {
+                                    LinearGradient(
+                                        colors: [Color(red: 0.14, green: 0.12, blue: 0.18), Color(red: 0.08, green: 0.08, blue: 0.11)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                }
+                                if showDelayedSpinner && !usingAudioFallback {
+                                    ZStack {
+                                        Circle().fill(Color.black.opacity(0.48)).frame(width: 44, height: 44)
+                                        ProgressView().tint(.white)
+                                    }
+                                }
+                            }
+                            if usingAudioFallback {
+                                VStack {
+                                    Button {
+                                        usingAudioFallback = false
+                                        loadCurrentItem()
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "music.note").font(.system(size: 12, weight: .semibold))
+                                            Text("Audio only").font(.inter(12, weight: .semibold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 12).frame(height: 34)
+                                        .background(Color.black.opacity(0.65))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.5))
+                                        .clipShape(Capsule())
+                                    }
+                                    .padding(.top, 14)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .aspectRatio(item.aspectRatio, contentMode: .fit)
                     } else if let mUrl = (item.mediaUrl ?? item.thumbnailUrl).flatMap(URL.init(string:)) {
                         AsyncImage(url: mUrl) { p in
                             if let img = p.image { img.resizable().scaledToFit() }
@@ -238,6 +292,19 @@ struct StoryViewerView: View {
                                 .background(Color.white).clipShape(Capsule())
                             }
                         }
+                        if group.isOwner && group.hasModerationWarning {
+                            let badgeColor: Color = group.isRemovedByModeration ? .telefamRed : Color(red: 0.96, green: 0.62, blue: 0.04)
+                            Button { showModerationSheet = true } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.circle.fill").font(.system(size: 12, weight: .bold))
+                                    Text(group.isRemovedByModeration ? "Removed" : "Warning")
+                                        .font(.inter(12, weight: .bold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12).frame(height: 38)
+                                .background(badgeColor).clipShape(Capsule())
+                            }
+                        }
                         Spacer()
                     }
 
@@ -341,7 +408,30 @@ struct StoryViewerView: View {
         .onChange(of: groupIndex) { _ in itemIndex = group?.nextUnseenStartIndex ?? 0; loadCurrentItem() }
         .onChange(of: itemIndex) { _ in loadCurrentItem() }
         .onReceive(timer) { _ in
-            guard let item, !isPaused else { return }
+            guard let item else { return }
+            if item.mediaKind == "VIDEO", !usingAudioFallback, let vp = videoPlayer {
+                let status = vp.currentItem?.status
+                if status == .failed, let fallback = item.audioFallbackUrl, !fallback.isEmpty {
+                    switchToAudioFallback(urlString: fallback)
+                } else if !isVideoFrameReady {
+                    if status == .readyToPlay && (vp.currentTime().seconds > 0.02 || vp.timeControlStatus == .playing) {
+                        withAnimation(.easeOut(duration: 0.2)) { isVideoFrameReady = true }
+                        showDelayedSpinner = false
+                        bufferingStartedAt = nil
+                    } else {
+                        let start = bufferingStartedAt ?? Date()
+                        if bufferingStartedAt == nil { bufferingStartedAt = start }
+                        let elapsed = Date().timeIntervalSince(start)
+                        if elapsed >= 0.35 && !showDelayedSpinner {
+                            showDelayedSpinner = true
+                        }
+                        if elapsed >= 4.0 && !isPaused, let fallback = item.audioFallbackUrl, !fallback.isEmpty {
+                            switchToAudioFallback(urlString: fallback)
+                        }
+                    }
+                }
+            }
+            guard !isPaused else { return }
             let step = (0.05 * Double(speed)) / item.effectivePlaybackDurationSec
             if progress + step >= 1.0 { goNext() } else { progress += step }
         }
@@ -369,6 +459,35 @@ struct StoryViewerView: View {
                 }
             }
         }
+        .sheet(isPresented: $showModerationSheet) {
+            if let group {
+                StoryModerationSheetView(
+                    group: group,
+                    onSubmitAppeal: { storyId, note in
+                        await store.submitAppeal(authClient: authClient, storyId: storyId, note: note)
+                    },
+                    onDeleteStory: { storyId in
+                        await store.deleteStory(authClient: authClient, storyId: storyId)
+                        onClose()
+                    }
+                )
+            }
+        }
+    }
+
+    private func switchToAudioFallback(urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        usingAudioFallback = true
+        showDelayedSpinner = false
+        bufferingStartedAt = nil
+        videoPlayer?.pause()
+        let fallbackItem = AVPlayerItem(url: url)
+        fallbackItem.preferredForwardBufferDuration = 1.5
+        let p = AVPlayer(playerItem: fallbackItem)
+        p.automaticallyWaitsToMinimizeStalling = false
+        p.rate = speed
+        p.play()
+        videoPlayer = p
     }
 
     private func loadCurrentItem() {
@@ -376,9 +495,19 @@ struct StoryViewerView: View {
         progress = 0
         liked = item.isLiked
         replySent = false
+        usingAudioFallback = false
+        isVideoFrameReady = false
+        showDelayedSpinner = false
+        bufferingStartedAt = Date()
         videoPlayer?.pause()
         if item.mediaKind == "VIDEO", let str = item.hlsUrl ?? item.mediaUrl, let url = URL(string: str) {
-            let p = AVPlayer(url: url)
+            let pItem = AVPlayerItem(url: url)
+            pItem.preferredForwardBufferDuration = 2.0
+            if !StoryMediaCache.shared.isFastUnconstrainedNetwork {
+                pItem.preferredPeakBitRate = 480_000
+            }
+            let p = AVPlayer(playerItem: pItem)
+            p.automaticallyWaitsToMinimizeStalling = false
             p.rate = speed
             p.play()
             videoPlayer = p
@@ -390,7 +519,7 @@ struct StoryViewerView: View {
             mp.play()
             musicPlayer = mp
         }
-        if !group.isOwner {
+        if !group.isOwner && !item.id.hasPrefix("local_") {
             Task { await store.markViewed(authClient: authClient, itemId: item.id) }
         }
     }

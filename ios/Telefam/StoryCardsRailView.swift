@@ -6,6 +6,7 @@ struct StoryCardsRailView: View {
     let ownerAvatar: UIImage?
     let onCreateStory: () -> Void
     let onOpenStory: (StoryGroupDTO) -> Void
+    var onOpenModerationModal: (StoryGroupDTO) -> Void = { _ in }
 
     var body: some View {
         let ranked = store.rankedHomeStories
@@ -27,17 +28,6 @@ struct StoryCardsRailView: View {
     @ViewBuilder
     private func ownerCard(ownerStory: StoryGroupDTO?) -> some View {
         let cardBg = scheme == .dark ? Color(red: 0.08, green: 0.08, blue: 0.10) : Color(red: 0.95, green: 0.96, blue: 0.97)
-        let isUploading: Bool = {
-            switch store.uploadState {
-            case .uploading, .processing: return true
-            default: return false
-            }
-        }()
-        let progressVal: Double = {
-            if case .uploading(let p, _) = store.uploadState { return p }
-            if case .processing = store.uploadState { return 0.92 }
-            return 0
-        }()
         let isFailed: Bool = {
             if case .failed = store.uploadState { return true }
             return false
@@ -47,9 +37,7 @@ struct StoryCardsRailView: View {
             RoundedRectangle(cornerRadius: 18)
                 .fill(cardBg)
 
-            if case .uploading(_, let cover) = store.uploadState, let cover {
-                Image(uiImage: cover).resizable().scaledToFill()
-            } else if case .processing(let cover) = store.uploadState, let cover {
+            if case .failed(_, let cover) = store.uploadState, let cover {
                 Image(uiImage: cover).resizable().scaledToFill()
             } else if let preview = ownerStory?.previewItem {
                 storyPreviewContent(item: preview)
@@ -58,34 +46,48 @@ struct StoryCardsRailView: View {
             }
 
             LinearGradient(
-                colors: [.black.opacity(0.18), .clear, .black.opacity(0.68)],
+                colors: [.black.opacity(0.18), .clear, .black.opacity(isFailed ? 0.72 : 0.62)],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
-            if isUploading {
+            // Quiet retry affordance ONLY on permanent upload failure (zero spinners on Home!)
+            if isFailed {
                 ZStack {
-                    Circle().fill(Color.black.opacity(0.58)).frame(width: 52, height: 52)
-                    Circle().stroke(Color.white.opacity(0.25), lineWidth: 3.5).frame(width: 44, height: 44)
-                    Circle()
-                        .trim(from: 0, to: max(progressVal, 0.12))
-                        .stroke(Color.telefamRedBright, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.white)
-                }
-            } else if isFailed {
-                ZStack {
-                    Circle().fill(Color.red.opacity(0.9)).frame(width: 48, height: 48)
+                    Circle().fill(Color.red.opacity(0.88)).frame(width: 44, height: 44)
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 18, weight: .bold))
+                        .font(.system(size: 17, weight: .bold))
                         .foregroundColor(.white)
                 }
             }
 
-            if ownerStory != nil && !isUploading {
+            if let ownerStory, ownerStory.hasModerationWarning {
+                let badgeColor: Color = ownerStory.isRemovedByModeration ? .telefamRed : Color(red: 0.96, green: 0.62, blue: 0.04)
+                VStack {
+                    HStack {
+                        Button {
+                            onOpenModerationModal(ownerStory)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(ownerStory.isRemovedByModeration ? "Removed" : "Warning")
+                                    .font(.inter(9, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(badgeColor)
+                            .clipShape(Capsule())
+                        }
+                        .padding(7)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+            }
+
+            if ownerStory != nil {
                 VStack {
                     HStack {
                         Spacer()
@@ -107,7 +109,7 @@ struct StoryCardsRailView: View {
 
             VStack(spacing: 6) {
                 Spacer()
-                if ownerStory == nil && !isUploading && !isFailed {
+                if ownerStory == nil && !isFailed {
                     ZStack {
                         Circle()
                             .fill(LinearGradient(colors: [.telefamRedBright, .telefamRed, .telefamRedDeep], startPoint: .top, endPoint: .bottom))
@@ -118,7 +120,7 @@ struct StoryCardsRailView: View {
                             .foregroundColor(.white)
                     }
                 }
-                Text(labelText(ownerStory: ownerStory, isUploading: isUploading, isFailed: isFailed))
+                Text(labelText(ownerStory: ownerStory, isFailed: isFailed))
                     .font(.inter(12, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -131,12 +133,15 @@ struct StoryCardsRailView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 18)
                 .stroke(
-                    (isUploading || ownerStory != nil) ? Color.telefamRed : Color.primary.opacity(0.1),
-                    lineWidth: (isUploading || ownerStory != nil) ? 2 : 1
+                    (ownerStory?.isRemovedByModeration == true || isFailed) ? Color.telefamRed
+                    : ownerStory?.isFlagged == true ? Color(red: 0.96, green: 0.62, blue: 0.04)
+                    : ownerStory != nil ? Color.telefamRed
+                    : Color.primary.opacity(0.1),
+                    lineWidth: (ownerStory != nil || isFailed) ? 2 : 1
                 )
         )
         .onTapGesture {
-            if let ownerStory, !isUploading {
+            if let ownerStory {
                 onOpenStory(ownerStory)
             } else {
                 onCreateStory()
@@ -144,9 +149,7 @@ struct StoryCardsRailView: View {
         }
     }
 
-    private func labelText(ownerStory: StoryGroupDTO?, isUploading: Bool, isFailed: Bool) -> String {
-        if case .processing = store.uploadState { return "Processing" }
-        if isUploading { return "Uploading" }
+    private func labelText(ownerStory: StoryGroupDTO?, isFailed: Bool) -> String {
         if isFailed { return "Retry" }
         return ownerStory != nil ? "Your story" : "Create"
     }
@@ -237,6 +240,18 @@ struct StoryCardsRailView: View {
                     .lineLimit(4)
                     .padding(.horizontal, 8)
             }
+        } else if item.mediaKind == "VIDEO" {
+            if let thumb = item.thumbnailUrl.flatMap(URL.init(string:)) {
+                AsyncImage(url: thumb) { phase in
+                    if let img = phase.image {
+                        img.resizable().scaledToFill()
+                    } else {
+                        videoPlaceholderGradient
+                    }
+                }
+            } else {
+                videoPlaceholderGradient
+            }
         } else {
             AsyncImage(url: (item.thumbnailUrl ?? item.mediaUrl).flatMap(URL.init(string:))) { phase in
                 if let img = phase.image {
@@ -245,6 +260,19 @@ struct StoryCardsRailView: View {
                     Color.black.opacity(0.35)
                 }
             }
+        }
+    }
+
+    private var videoPlaceholderGradient: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.16, green: 0.16, blue: 0.22), Color(red: 0.09, green: 0.09, blue: 0.13)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            Image(systemName: "video.fill")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundColor(.white.opacity(0.55))
         }
     }
 }

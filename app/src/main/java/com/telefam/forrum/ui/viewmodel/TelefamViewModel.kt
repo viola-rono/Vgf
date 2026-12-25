@@ -221,7 +221,8 @@ data class TelefamUiState(
     val storyUploadState: com.telefam.forrum.data.stories.StoryUploadProgress? = null,
     val storyMutualFriends: List<com.telefam.forrum.data.stories.StoryAudienceMember> = emptyList(),
     val showStoryCreator: Boolean = false,
-    val activeStoryViewerIndex: Int? = null
+    val activeStoryViewerIndex: Int? = null,
+    val activeStoryViewerSnapshot: List<com.telefam.forrum.data.stories.StoryGroupModel> = emptyList()
 ) {
     val isAuthBusy: Boolean
         get() = isSendingOtp || isGoogleLoading || isVerifyingOtp
@@ -972,12 +973,13 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
 
     fun openStoryViewer(group: com.telefam.forrum.data.stories.StoryGroupModel) {
         val ranked = com.telefam.forrum.data.stories.StoryFeedRanker.rankForHome(_uiState.value.stories, includeSeen = false)
-        val idx = ranked.indexOfFirst { it.storyId == group.storyId }.coerceAtLeast(0)
-        _uiState.update { it.copy(activeStoryViewerIndex = idx) }
+        val snapshot = if (ranked.any { it.storyId == group.storyId }) ranked else listOf(group) + ranked
+        val idx = snapshot.indexOfFirst { it.storyId == group.storyId }.coerceAtLeast(0)
+        _uiState.update { it.copy(activeStoryViewerIndex = idx, activeStoryViewerSnapshot = snapshot) }
     }
 
     fun closeStoryViewer() {
-        _uiState.update { it.copy(activeStoryViewerIndex = null) }
+        _uiState.update { it.copy(activeStoryViewerIndex = null, activeStoryViewerSnapshot = emptyList()) }
     }
 
     fun submitStory(
@@ -991,6 +993,8 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
         musicTrack: com.telefam.forrum.data.stories.StoryMusicTrack?,
         customAudienceIds: List<String>
     ) {
+        val state = _uiState.value
+        val ownerId = sessionStore.currentSession()?.userId ?: "me"
         _uiState.update { it.copy(showStoryCreator = false) }
         storyRepository.enqueueStoryUpload(
             slides = slides,
@@ -1001,7 +1005,11 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
             linkUrl = linkUrl,
             linkLabel = linkLabel,
             musicTrack = musicTrack,
-            customAudienceIds = customAudienceIds
+            customAudienceIds = customAudienceIds,
+            ownerId = ownerId,
+            ownerDisplayName = state.ownerDisplayName.ifBlank { "You" },
+            ownerUsername = state.ownerUsername.ifBlank { "you" },
+            ownerAvatarUrl = state.ownerAvatarUrl
         )
         showTransientMessage("Uploading story")
     }

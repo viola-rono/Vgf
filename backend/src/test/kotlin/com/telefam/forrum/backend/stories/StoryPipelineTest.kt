@@ -171,4 +171,47 @@ class StoryPipelineTest {
         assertTrue(StoryMediaInspector.isAllowedMusicPreviewUrl("https://audio-ssl.itunes.apple.com/itunes-assets/test.m4a"))
         assertFalse(StoryMediaInspector.isAllowedMusicPreviewUrl("https://evil.example.com/song.mp3"))
     }
+
+    @Test
+    fun `moderation scorer applies 0_85 removal and 0_50 warning thresholds with confidence levels`() {
+        val passJson = """{"results":[{"flagged":false,"categories":{"harassment":false},"category_scores":{"harassment":0.12}}]}"""
+        val pass = StoryModerationScorer.evaluateOmniResponse(passJson)
+        assertEquals("PASSED", pass.status)
+        assertEquals("LOW", pass.confidenceLevel)
+
+        val warnJson = """{"results":[{"flagged":false,"categories":{"violence":false},"category_scores":{"violence":0.64}}]}"""
+        val warn = StoryModerationScorer.evaluateOmniResponse(warnJson)
+        assertEquals("FLAGGED", warn.status)
+        assertEquals("MEDIUM", warn.confidenceLevel)
+        assertEquals(0.64, warn.riskScore, 0.001)
+        assertEquals("Flagged for possible violations", warn.reason)
+
+        val removeJson = """{"results":[{"flagged":true,"categories":{"hate":true},"category_scores":{"hate":0.91}}]}"""
+        val remove = StoryModerationScorer.evaluateOmniResponse(removeJson)
+        assertEquals("REJECTED", remove.status)
+        assertEquals("HIGH", remove.confidenceLevel)
+        assertEquals("Removed because of violations", remove.reason)
+        assertTrue(remove.categoriesJson.contains("hate"))
+
+        val severeJson = """{"results":[{"flagged":true,"categories":{"violence/graphic":true},"category_scores":{"violence/graphic":0.42}}]}"""
+        val severe = StoryModerationScorer.evaluateOmniResponse(severeJson)
+        assertEquals("REJECTED", severe.status)
+    }
+
+    @Test
+    fun `hls master playlist lists low bitrate 360p first followed by 720p and audio fallback`() {
+        val master = StoryHlsMasterBuilder.buildMasterPlaylist(
+            hasV360 = true,
+            hasV720 = true,
+            hasAudioFallback = true
+        )
+        val idx360 = master.indexOf("v360/stream.m3u8")
+        val idx720 = master.indexOf("v720/stream.m3u8")
+        val idxAudio = master.indexOf("audio/stream.m3u8")
+        assertTrue(idx360 > 0)
+        assertTrue(idx720 > idx360)
+        assertTrue(idxAudio > idx720)
+        assertTrue(master.contains("BANDWIDTH=460000"))
+        assertTrue(master.contains("BANDWIDTH=72000"))
+    }
 }

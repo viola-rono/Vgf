@@ -4,10 +4,12 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +37,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,6 +61,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -77,13 +81,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.telefam.forrum.data.stories.StoryAudienceMember
 import com.telefam.forrum.data.stories.StoryCatalog
 import com.telefam.forrum.data.stories.StoryGroupModel
+import com.telefam.forrum.data.stories.StoryMediaCache
 import com.telefam.forrum.data.stories.StoryOverlay
 import com.telefam.forrum.data.stories.StoryVisibility
 import com.telefam.forrum.ui.icons.LucideIcons
@@ -118,24 +128,37 @@ fun StoryViewerScreen(
     onMuteUser: suspend (targetUserId: String) -> Result<Unit>,
     onBlockUser: (targetUserId: String) -> Unit,
     onReportItem: suspend (itemId: String, reason: String) -> Result<String>,
+    onSubmitAppeal: suspend (storyId: String, note: String) -> Result<String> = { _, _ -> Result.failure(IllegalStateException("Unavailable")) },
     onFeedback: (String) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var groupIndex by remember(initialGroupIndex) { mutableIntStateOf(initialGroupIndex.coerceIn(0, (storyGroups.size - 1).coerceAtLeast(0))) }
-    val group = storyGroups.getOrNull(groupIndex) ?: run {
+    // Freeze story queue snapshot at open so marking items viewed on Home never shifts/crashes the active viewer!
+    val stableGroups = remember(storyGroups) { storyGroups }
+    if (stableGroups.isEmpty()) {
         LaunchedEffect(Unit) { onClose() }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black))
         return
     }
+
+    var groupIndex by remember(initialGroupIndex) {
+        mutableIntStateOf(initialGroupIndex.coerceIn(0, stableGroups.lastIndex))
+    }
+    val safeGroupIndex = groupIndex.coerceIn(0, stableGroups.lastIndex)
+    val group = stableGroups[safeGroupIndex]
+    if (group.items.isEmpty()) {
+        LaunchedEffect(group.storyId) { onClose() }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+        return
+    }
+
     var itemIndex by remember(group.storyId) {
-        mutableIntStateOf(group.nextUnseenStartIndex.coerceIn(0, (group.items.size - 1).coerceAtLeast(0)))
+        mutableIntStateOf(group.nextUnseenStartIndex.coerceIn(0, group.items.lastIndex))
     }
-    val item = group.items.getOrNull(itemIndex) ?: run {
-        LaunchedEffect(Unit) { onClose() }
-        return
-    }
+    val safeItemIndex = itemIndex.coerceIn(0, group.items.lastIndex)
+    val item = group.items[safeItemIndex]
 
     var progress by remember(item.id) { mutableFloatStateOf(0f) }
     var isHoldingPause by remember { mutableStateOf(false) }
@@ -147,31 +170,42 @@ fun StoryViewerScreen(
     var audienceSheetTitle by remember { mutableStateOf<String?>(null) }
     var audienceMembers by remember { mutableStateOf<List<StoryAudienceMember>>(emptyList()) }
     var showEditPrivacySheet by remember { mutableStateOf(false) }
-    var musicPlaying by remember { mutableStateOf(false) }
+    var showModerationModal by remember { mutableStateOf(false) }
+    var musicPreparedUrl by remember { mutableStateOf<String?>(null) }
+    var musicReady by remember { mutableStateOf(false) }
 
     val musicPlayer = remember { MediaPlayer() }
     DisposableEffect(Unit) {
         onDispose {
             runCatching {
-                if (musicPlayer.isPlaying) musicPlayer.stop()
+                musicPlayer.setOnPreparedListener(null)
+                musicPlayer.setOnErrorListener(null)
+                if (musicReady) {
+                    runCatching { if (musicPlayer.isPlaying) musicPlayer.stop() }
+                }
                 musicPlayer.release()
             }
         }
     }
 
-    LaunchedEffect(group.musicPreviewUrl, isHoldingPause) {
+    val isPaused = isHoldingPause || menuExpanded || audienceSheetTitle != null || showEditPrivacySheet || showModerationModal || replyText.isNotBlank()
+
+    LaunchedEffect(group.musicPreviewUrl, isPaused) {
         val url = group.musicPreviewUrl
         if (url.isNullOrBlank()) {
-            runCatching { if (musicPlayer.isPlaying) musicPlayer.stop() }
-            musicPlaying = false
+            if (musicReady) runCatching { if (musicPlayer.isPlaying) musicPlayer.stop() }
+            musicReady = false
+            musicPreparedUrl = null
             return@LaunchedEffect
         }
-        if (isHoldingPause) {
-            runCatching { if (musicPlayer.isPlaying) musicPlayer.pause() }
+        if (isPaused) {
+            if (musicReady) runCatching { if (musicPlayer.isPlaying) musicPlayer.pause() }
             return@LaunchedEffect
         }
         runCatching {
-            if (!musicPlaying) {
+            if (musicPreparedUrl != url || !musicReady) {
+                musicReady = false
+                musicPreparedUrl = url
                 musicPlayer.reset()
                 musicPlayer.setAudioAttributes(
                     AudioAttributes.Builder()
@@ -181,42 +215,49 @@ fun StoryViewerScreen(
                 )
                 musicPlayer.setDataSource(url)
                 musicPlayer.isLooping = true
-                musicPlayer.setOnPreparedListener { it.start(); musicPlaying = true }
+                musicPlayer.setOnErrorListener { _, _, _ ->
+                    musicReady = false
+                    true
+                }
+                musicPlayer.setOnPreparedListener { mp ->
+                    musicReady = true
+                    if (!isPaused) runCatching { mp.start() }
+                }
                 musicPlayer.prepareAsync()
             } else {
-                musicPlayer.start()
+                if (!musicPlayer.isPlaying) musicPlayer.start()
             }
+        }.onFailure {
+            musicReady = false
         }
     }
 
-    // Record view immediately when opening non-owner item
+    // Record view asynchronously off UI flow when opening a non-owner, non-local item
     LaunchedEffect(item.id) {
-        if (!group.isOwner) {
-            onMarkViewed(item.id)
+        if (!group.isOwner && !group.isLocalOptimistic && !item.id.startsWith("local_")) {
+            runCatching { onMarkViewed(item.id) }
         }
     }
 
     fun goNext() {
-        if (itemIndex < group.items.lastIndex) {
-            itemIndex += 1
-        } else if (groupIndex < storyGroups.lastIndex) {
-            groupIndex += 1
+        if (safeItemIndex < group.items.lastIndex) {
+            itemIndex = safeItemIndex + 1
+        } else if (safeGroupIndex < stableGroups.lastIndex) {
+            groupIndex = safeGroupIndex + 1
         } else {
             onClose()
         }
     }
 
     fun goPrev() {
-        if (itemIndex > 0) {
-            itemIndex -= 1
-        } else if (groupIndex > 0) {
-            groupIndex -= 1
+        if (safeItemIndex > 0) {
+            itemIndex = safeItemIndex - 1
+        } else if (safeGroupIndex > 0) {
+            groupIndex = safeGroupIndex - 1
         } else {
             progress = 0f
         }
     }
-
-    val isPaused = isHoldingPause || menuExpanded || audienceSheetTitle != null || showEditPrivacySheet || replyText.isNotBlank()
 
     // Auto-advance timer matching media duration & playback speed
     LaunchedEffect(item.id, isPaused, playbackSpeed) {
@@ -252,8 +293,8 @@ fun StoryViewerScreen(
             }
             .testTag("story_viewer_screen")
     ) {
-        // Blurred matching ambient backdrop so ANY aspect ratio fits cleanly without clipping or overlapping
-        val bgMediaUrl = item.thumbnailUrl ?: item.mediaUrl
+        // Soft ambient backdrop so ANY aspect ratio fits cleanly without harsh black screen or API<31 GPU crashes
+        val bgMediaUrl = if (item.mediaKind == "VIDEO") item.thumbnailUrl else (item.thumbnailUrl ?: item.mediaUrl)
         if (item.mediaKind == "TEXT") {
             val bgSpec = StoryCatalog.textBackground(item.textBgId)
             Box(
@@ -261,16 +302,24 @@ fun StoryViewerScreen(
                     .fillMaxSize()
                     .background(Brush.linearGradient(listOf(Color(bgSpec.startHex), Color(bgSpec.endHex))))
             )
-        } else if (!bgMediaUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = bgMediaUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
+        } else {
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .blur(32.dp)
+                    .background(Brush.verticalGradient(listOf(Color(0xFF1F1B24), Color(0xFF101016), Color(0xFF18121B))))
             )
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f)))
+            if (!bgMediaUrl.isNullOrBlank()) {
+                val blurMod = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Modifier.blur(32.dp) else Modifier
+                AsyncImage(
+                    model = bgMediaUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(blurMod)
+                )
+                Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.44f)))
+            }
         }
 
         // Main media centered preserving its natural aspect ratio
@@ -298,13 +347,23 @@ fun StoryViewerScreen(
                     if (!videoUri.isNullOrBlank()) {
                         StoryVideoPlaybackPane(
                             videoUrl = videoUri,
+                            audioFallbackUrl = item.audioFallbackUrl,
+                            posterThumbnailUrl = item.thumbnailUrl,
                             paused = isPaused,
                             speed = playbackSpeed,
-                            aspectRatio = item.aspectRatio,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(item.aspectRatio, matchHeightConstraintsFirst = item.aspectRatio < 0.8f)
                         )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(item.aspectRatio, matchHeightConstraintsFirst = item.aspectRatio < 0.8f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = Color.White, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                        }
                     }
                 }
                 else -> {
@@ -347,8 +406,8 @@ fun StoryViewerScreen(
             ) {
                 group.items.forEachIndexed { idx, _ ->
                     val segProgress = when {
-                        idx < itemIndex -> 1f
-                        idx == itemIndex -> progress
+                        idx < safeItemIndex -> 1f
+                        idx == safeItemIndex -> progress
                         else -> 0f
                     }
                     LinearProgressIndicator(
@@ -583,6 +642,32 @@ fun StoryViewerScreen(
                         }
                     }
                 }
+                if (group.hasModerationWarning) {
+                    val isRemoved = group.isRemovedByModeration
+                    val badgeColor = if (isRemoved) TelefamRed else Color(0xFFF59E0B)
+                    Surface(
+                        shape = CircleShape,
+                        color = badgeColor.copy(alpha = 0.92f),
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clickable { showModerationModal = true }
+                            .testTag("story_viewer_moderation_review_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(LucideIcons.AlertCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = if (isRemoved) "Removed" else "Warning",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
             }
 
             if (group.isOwner) {
@@ -642,14 +727,14 @@ fun StoryViewerScreen(
                         }
                     }
 
-                    if (groupIndex < storyGroups.lastIndex) {
+                    if (safeGroupIndex < stableGroups.lastIndex) {
                         Surface(
                             shape = CircleShape,
                             color = Color.Black.copy(alpha = 0.6f),
                             border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.24f)),
                             modifier = Modifier
                                 .size(48.dp)
-                                .clickable { groupIndex += 1 }
+                                .clickable { groupIndex = safeGroupIndex + 1 }
                                 .testTag("story_next_user_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -814,47 +899,239 @@ fun StoryViewerScreen(
             onDismiss = { showEditPrivacySheet = false }
         )
     }
+    if (showModerationModal) {
+        StoryModerationModal(
+            group = group,
+            onSubmitAppeal = onSubmitAppeal,
+            onDeleteStory = { id ->
+                onDeleteStory(id).also { if (it.isSuccess) onClose() }
+            },
+            onFeedback = onFeedback,
+            onDismiss = { showModerationModal = false }
+        )
+    }
 }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 private fun StoryVideoPlaybackPane(
     videoUrl: String,
+    audioFallbackUrl: String?,
+    posterThumbnailUrl: String?,
     paused: Boolean,
     speed: Float,
-    aspectRatio: Float,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val player = remember(videoUrl) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.parse(videoUrl)))
-            repeatMode = Player.REPEAT_MODE_ONE
-            prepare()
-            playWhenReady = !paused
+    var usingAudioFallback by remember(videoUrl) { mutableStateOf(false) }
+    var firstFrameRendered by remember(videoUrl, usingAudioFallback) { mutableStateOf(false) }
+    var isBuffering by remember(videoUrl, usingAudioFallback) { mutableStateOf(true) }
+    var showDelayedSpinner by remember(videoUrl, usingAudioFallback) { mutableStateOf(false) }
+    var playerError by remember(videoUrl, usingAudioFallback) { mutableStateOf(false) }
+
+    val activeStreamUrl = if (usingAudioFallback && !audioFallbackUrl.isNullOrBlank()) audioFallbackUrl else videoUrl
+    val isFastNet = remember(context) { StoryMediaCache.isFastUnconstrainedNetwork(context) }
+
+    val player = remember(activeStreamUrl) {
+        val trackSelector = DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .apply {
+                    if (!isFastNet) {
+                        setMaxVideoBitrate(500_000)
+                    }
+                }
+                .build()
+        }
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 1_500,
+                /* maxBufferMs = */ 15_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_000
+            )
+            .build()
+        val dataSourceFactory = DefaultDataSource.Factory(
+            context,
+            StoryMediaCache.buildDataSourceFactory(context)
+        )
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+
+        ExoPlayer.Builder(context)
+            .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .apply {
+                addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        firstFrameRendered = true
+                        isBuffering = false
+                        showDelayedSpinner = false
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> isBuffering = true
+                            Player.STATE_READY -> {
+                                isBuffering = false
+                                showDelayedSpinner = false
+                                if (usingAudioFallback) {
+                                    // Audio-only has no video frames to trigger onRenderedFirstFrame
+                                    firstFrameRendered = true
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+
+                    override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                        if (!usingAudioFallback && !audioFallbackUrl.isNullOrBlank()) {
+                            usingAudioFallback = true
+                        } else {
+                            playerError = true
+                            isBuffering = false
+                            showDelayedSpinner = false
+                        }
+                    }
+                })
+                runCatching {
+                    setMediaItem(MediaItem.fromUri(Uri.parse(activeStreamUrl)))
+                    repeatMode = Player.REPEAT_MODE_ONE
+                    prepare()
+                    playWhenReady = !paused
+                }.onFailure {
+                    if (!usingAudioFallback && !audioFallbackUrl.isNullOrBlank()) {
+                        usingAudioFallback = true
+                    } else {
+                        playerError = true
+                    }
+                }
+            }
+    }
+
+    // Delayed loading spinner: show ONLY if loading takes longer than 350ms
+    LaunchedEffect(isBuffering, firstFrameRendered, playerError) {
+        if (isBuffering && !playerError) {
+            delay(350L)
+            if (isBuffering && !playerError) {
+                showDelayedSpinner = true
+            }
+        } else {
+            showDelayedSpinner = false
         }
     }
+
+    // Automatic audio-only fallback when video stalls buffering >4s on ultra-weak connection
+    LaunchedEffect(isBuffering, usingAudioFallback, audioFallbackUrl, paused) {
+        if (isBuffering && !paused && !usingAudioFallback && !audioFallbackUrl.isNullOrBlank()) {
+            delay(4_000L)
+            if (isBuffering && !paused && !usingAudioFallback) {
+                usingAudioFallback = true
+            }
+        }
+    }
+
     LaunchedEffect(paused, speed) {
-        player.playWhenReady = !paused
-        player.playbackParameters = PlaybackParameters(speed)
+        runCatching {
+            player.playWhenReady = !paused
+            player.playbackParameters = PlaybackParameters(speed)
+        }
     }
     DisposableEffect(player) {
-        onDispose { player.release() }
+        onDispose { runCatching { player.release() } }
     }
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                useController = false
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                this.player = player
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            }
-        },
-        update = { it.player = player },
-        modifier = modifier
+
+    val showPoster = usingAudioFallback || !firstFrameRendered || playerError
+    val posterAlpha by animateFloatAsState(
+        targetValue = if (showPoster) 1f else 0f,
+        label = "story_video_poster_fade"
     )
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    this.player = player
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+            },
+            update = { it.player = player },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Poster overlay stays visible until first frame renders (or continuously in audio-only fallback mode)
+        if (posterAlpha > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(posterAlpha)
+                    .background(Brush.verticalGradient(listOf(Color(0xFF231E2A), Color(0xFF141219)))),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!posterThumbnailUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = posterThumbnailUrl,
+                        contentDescription = "Video thumbnail",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                when {
+                    playerError -> {
+                        Text("Unable to play", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                    showDelayedSpinner -> {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(Color.Black.copy(alpha = 0.48f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact audio-only pill when playing low-bandwidth fallback stream (tap to retry video)
+        if (usingAudioFallback) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.65f),
+                border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.28f)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 14.dp)
+                    .height(34.dp)
+                    .clickable {
+                        usingAudioFallback = false
+                        playerError = false
+                        isBuffering = true
+                    }
+                    .testTag("story_audio_only_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(LucideIcons.Music, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Text("Audio only", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
 }
 
 private fun relativeTimeLabel(epochMs: Long): String {

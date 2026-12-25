@@ -154,6 +154,7 @@ data class StoryItemModel(
     val trimEndMs: Long,
     val mediaUrl: String? = null,
     val hlsUrl: String? = null,
+    val audioFallbackUrl: String? = null,
     val thumbnailUrl: String? = null,
     val captionUrl: String? = null,
     val textBody: String? = null,
@@ -210,6 +211,11 @@ data class StoryGroupModel(
     val allViewed: Boolean,
     val firstUnseenIndex: Int,
     val customAudienceIds: List<String> = emptyList(),
+    val moderationStatus: String? = null,
+    val moderationReason: String? = null,
+    val moderationCategories: List<String> = emptyList(),
+    val appealStatus: String? = null,
+    val isLocalOptimistic: Boolean = false,
     val items: List<StoryItemModel>
 ) {
     val previewItem: StoryItemModel?
@@ -220,6 +226,33 @@ data class StoryGroupModel(
 
     val hasUnseen: Boolean
         get() = items.any { !it.isViewed }
+
+    val isFlagged: Boolean
+        get() = isOwner && moderationStatus == "FLAGGED"
+
+    val isRemovedByModeration: Boolean
+        get() = isOwner && moderationStatus == "REJECTED"
+
+    val hasModerationWarning: Boolean
+        get() = isFlagged || isRemovedByModeration
+
+    val plainModerationTitle: String
+        get() {
+            val hasVideo = items.any { it.mediaKind == "VIDEO" }
+            return when {
+                isRemovedByModeration -> if (hasVideo) "Video removed" else "Story removed"
+                else -> "Content warning"
+            }
+        }
+
+    val plainModerationNotice: String
+        get() {
+            val hasVideo = items.any { it.mediaKind == "VIDEO" }
+            return moderationReason?.takeIf { it.isNotBlank() } ?: when {
+                isRemovedByModeration -> if (hasVideo) "Video removed because of violations" else "Story removed because of violations"
+                else -> if (hasVideo) "Video flagged for possible violations" else "Story flagged for possible violations"
+            }
+        }
 }
 
 @JsonClass(generateAdapter = true)

@@ -57,6 +57,11 @@ data class StoryGroupRecord(
     val aiDetected: Boolean,
     val aiDetectionSource: String?,
     val moderationStatus: String,
+    val moderationRiskScore: Double = 0.0,
+    val moderationConfidenceLevel: String = "LOW",
+    val moderationReason: String? = null,
+    val moderationCategoriesJson: String = "[]",
+    val appealStatus: String? = null,
     val locationLabel: String?,
     val linkUrl: String?,
     val linkLabel: String?,
@@ -361,6 +366,8 @@ class StoryDatabase(private val authDb: AuthDatabase) {
             SELECT
                 s.id, s.owner_id, s.visibility, s.expires_hours, s.status,
                 s.ai_labeled_by_owner, s.ai_detected, s.ai_detection_source, s.moderation_status,
+                s.moderation_risk_score, s.moderation_confidence_level, s.moderation_reason, s.moderation_categories_json,
+                (SELECT a.status FROM story_moderation_appeals a WHERE a.story_id = s.id AND a.owner_id = s.owner_id LIMIT 1) AS appeal_status,
                 s.location_label, s.link_url, s.link_label,
                 s.music_track_id, s.music_title, s.music_artist, s.music_preview_url, s.music_artwork_url,
                 s.created_at, s.expires_at,
@@ -378,7 +385,7 @@ class StoryDatabase(private val authDb: AuthDatabase) {
             WHERE s.deleted_at IS NULL
               AND s.expires_at > NOW()
               AND s.status IN ('UPLOADED', 'PROCESSING', 'READY')
-              AND s.moderation_status <> 'REJECTED'
+              AND (s.moderation_status <> 'REJECTED' OR s.owner_id = ?)
               AND NOT EXISTS (
                   SELECT 1 FROM user_blocks b
                   WHERE (b.blocker_id = ? AND b.blocked_id = s.owner_id)
@@ -416,11 +423,12 @@ class StoryDatabase(private val authDb: AuthDatabase) {
             LIMIT 80
             """.trimIndent()
         ).use { stmt ->
-            for (i in 1..9) stmt.setObject(i, viewerId)
+            for (i in 1..10) stmt.setObject(i, viewerId)
             stmt.executeQuery().use { rs ->
                 val list = mutableListOf<StoryGroupRecord>()
                 while (rs.next()) {
                     val ownerId = rs.getObject("owner_id", UUID::class.java)
+                    val isOwner = ownerId == viewerId
                     val isFollowing = rs.getBoolean("is_following")
                     val followsViewer = rs.getBoolean("follows_viewer")
                     list.add(
@@ -431,7 +439,7 @@ class StoryDatabase(private val authDb: AuthDatabase) {
                             ownerUsername = rs.getString("username") ?: "",
                             ownerAvatarKey = rs.getString("avatar_key"),
                             ownerLastActiveAtEpochMs = rs.getTimestamp("last_active_at")?.toInstant()?.toEpochMilli() ?: 0L,
-                            isOwner = ownerId == viewerId,
+                            isOwner = isOwner,
                             isMutualFriend = isFollowing && followsViewer,
                             isFollowing = isFollowing,
                             visibility = rs.getString("visibility"),
@@ -441,6 +449,11 @@ class StoryDatabase(private val authDb: AuthDatabase) {
                             aiDetected = rs.getBoolean("ai_detected"),
                             aiDetectionSource = rs.getString("ai_detection_source"),
                             moderationStatus = rs.getString("moderation_status"),
+                            moderationRiskScore = if (isOwner) rs.getDouble("moderation_risk_score") else 0.0,
+                            moderationConfidenceLevel = if (isOwner) (rs.getString("moderation_confidence_level") ?: "LOW") else "LOW",
+                            moderationReason = if (isOwner) rs.getString("moderation_reason") else null,
+                            moderationCategoriesJson = if (isOwner) (rs.getString("moderation_categories_json") ?: "[]") else "[]",
+                            appealStatus = if (isOwner) rs.getString("appeal_status") else null,
                             locationLabel = rs.getString("location_label"),
                             linkUrl = rs.getString("link_url"),
                             linkLabel = rs.getString("link_label"),
@@ -838,6 +851,16 @@ class StoryDatabase(private val authDb: AuthDatabase) {
         }
     }
 
+    fun updateItemThumbnail(storyItemId: UUID, thumbKey: String) = withServiceTx { conn ->
+        conn.prepareStatement(
+            "UPDATE story_items SET thumbnail_key = ? WHERE id = ?"
+        ).use { stmt ->
+            stmt.setString(1, thumbKey)
+            stmt.setObject(2, storyItemId)
+            stmt.executeUpdate()
+        }
+    }
+
     fun completeJob(
         jobId: UUID,
         storyId: UUID,
@@ -851,6 +874,10 @@ class StoryDatabase(private val authDb: AuthDatabase) {
         aiDetected: Boolean,
         aiSource: String?,
         moderationStatus: String,
+        moderationRiskScore: Double = 0.0,
+        moderationConfidenceLevel: String = "LOW",
+        moderationReason: String? = null,
+        moderationCategoriesJson: String = "[]",
         durationMs: Long
     ) = withServiceTx { conn ->
         conn.prepareStatement(
@@ -882,14 +909,22 @@ class StoryDatabase(private val authDb: AuthDatabase) {
             SET status = CASE WHEN status = 'DELETED' THEN 'DELETED' ELSE 'READY' END,
                 ai_detected = ai_detected OR ?,
                 ai_detection_source = COALESCE(?, ai_detection_source),
-                moderation_status = ?
+                moderation_status = ?,
+                moderation_risk_score = ?,
+                moderation_confidence_level = ?,
+                moderation_reason = ?,
+                moderation_categories_json = ?
             WHERE id = ?
             """.trimIndent()
         ).use { stmt ->
             stmt.setBoolean(1, aiDetected)
             stmt.setStringOrNull(2, aiSource)
             stmt.setString(3, moderationStatus)
-            stmt.setObject(4, storyId)
+            stmt.setDouble(4, moderationRiskScore.coerceIn(0.0, 1.0))
+            stmt.setString(5, moderationConfidenceLevel)
+            stmt.setStringOrNull(6, moderationReason?.take(240))
+            stmt.setString(7, moderationCategoriesJson.take(1000))
+            stmt.setObject(8, storyId)
             stmt.executeUpdate()
         }
         conn.prepareStatement(
@@ -963,14 +998,19 @@ class StoryDatabase(private val authDb: AuthDatabase) {
         flagged: Boolean,
         aiSourceDetected: Boolean,
         status: String,
-        detailsJson: String
+        detailsJson: String,
+        riskScore: Double = 0.0,
+        confidenceLevel: String = "LOW",
+        reason: String? = null,
+        categoriesJson: String = "[]"
     ) = withServiceTx { conn ->
         conn.prepareStatement(
             """
             INSERT INTO story_moderation_events (
-                id, story_item_id, provider, model, flagged, ai_source_detected, status, details_json
+                id, story_item_id, provider, model, flagged, ai_source_detected,
+                status, details_json, risk_score, confidence_level, reason, categories_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent()
         ).use { stmt ->
             stmt.setObject(1, UUID.randomUUID())
@@ -981,8 +1021,39 @@ class StoryDatabase(private val authDb: AuthDatabase) {
             stmt.setBoolean(6, aiSourceDetected)
             stmt.setString(7, status)
             stmt.setString(8, detailsJson.take(8000))
+            stmt.setDouble(9, riskScore.coerceIn(0.0, 1.0))
+            stmt.setString(10, confidenceLevel)
+            stmt.setStringOrNull(11, reason?.take(240))
+            stmt.setString(12, categoriesJson.take(1000))
             stmt.executeUpdate()
         }
+    }
+
+    fun submitModerationAppeal(ownerId: UUID, storyId: UUID, note: String): String? = withUserRls(ownerId) { conn ->
+        val modStatus = conn.prepareStatement(
+            "SELECT moderation_status FROM stories WHERE id = ? AND owner_id = ? AND deleted_at IS NULL"
+        ).use { stmt ->
+            stmt.setObject(1, storyId)
+            stmt.setObject(2, ownerId)
+            stmt.executeQuery().use { if (it.next()) it.getString(1) else null }
+        } ?: return@withUserRls null
+        if (modStatus != "FLAGGED" && modStatus != "REJECTED") {
+            return@withUserRls "NOT_FLAGGED"
+        }
+        val inserted = conn.prepareStatement(
+            """
+            INSERT INTO story_moderation_appeals (id, story_id, owner_id, note, status)
+            VALUES (?, ?, ?, ?, 'PENDING')
+            ON CONFLICT (story_id, owner_id) DO NOTHING
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, UUID.randomUUID())
+            stmt.setObject(2, storyId)
+            stmt.setObject(3, ownerId)
+            stmt.setString(4, note.trim().take(500))
+            stmt.executeUpdate()
+        }
+        if (inserted > 0) "PENDING" else "ALREADY_SUBMITTED"
     }
 
     fun getJobForOwner(ownerId: UUID, jobId: UUID): StoryJobRecord? = withUserRls(ownerId) { conn ->

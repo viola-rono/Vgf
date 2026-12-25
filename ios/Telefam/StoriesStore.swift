@@ -158,6 +158,7 @@ struct StoryItemDTO: Codable, Identifiable, Equatable {
     let trimEndMs: Int64
     let mediaUrl: String?
     let hlsUrl: String?
+    let audioFallbackUrl: String?
     let thumbnailUrl: String?
     let captionUrl: String?
     let textBody: String?
@@ -213,11 +214,35 @@ struct StoryGroupDTO: Codable, Identifiable, Equatable {
     var firstUnseenIndex: Int
     var customAudienceIds: [String]
     var items: [StoryItemDTO]
+    var moderationStatus: String?
+    var moderationReason: String?
+    var moderationCategories: [String]?
+    var appealStatus: String?
+    var isLocalOptimistic: Bool?
 
     var id: String { storyId }
     var hasUnseen: Bool { items.contains(where: { !$0.isViewed }) }
     var previewItem: StoryItemDTO? { items.first(where: { !$0.isViewed }) ?? items.first }
     var nextUnseenStartIndex: Int { items.firstIndex(where: { !$0.isViewed }) ?? 0 }
+    var isFlagged: Bool { (moderationStatus ?? "").uppercased() == "FLAGGED" }
+    var isRemovedByModeration: Bool { (moderationStatus ?? "").uppercased() == "REJECTED" }
+    var hasModerationWarning: Bool { isFlagged || isRemovedByModeration }
+    var isUploadingLocally: Bool { isLocalOptimistic == true }
+
+    var plainModerationTitle: String {
+        let hasVideo = items.contains(where: { $0.mediaKind == "VIDEO" })
+        if isRemovedByModeration { return hasVideo ? "Video removed" : "Story removed" }
+        return "Content warning"
+    }
+
+    var plainModerationNotice: String {
+        if let reason = moderationReason, !reason.isEmpty { return reason }
+        let hasVideo = items.contains(where: { $0.mediaKind == "VIDEO" })
+        if isRemovedByModeration {
+            return hasVideo ? "Video removed because of violations" : "Story removed because of violations"
+        }
+        return hasVideo ? "Video flagged for possible violations" : "Story flagged for possible violations"
+    }
 }
 
 struct StoryAudienceMemberDTO: Codable, Identifiable, Equatable {
@@ -237,6 +262,8 @@ private struct PresignRequestDTO: Codable { let mediaKind: String; let mimeType:
 private struct PresignResponseDTO: Codable { let storageKey: String; let uploadUrl: String }
 private struct StoryLikeToggleDTO: Codable { let liked: Bool; let likesCount: Int64 }
 private struct StoryReportResponseDTO: Codable { let reportId: String }
+private struct StoryAppealRequestDTO: Codable { let note: String }
+private struct StoryAppealResponseDTO: Codable { let status: String }
 
 private struct CreateStoryItemWireDTO: Codable {
     let mediaKind: String
@@ -279,6 +306,7 @@ final class StoriesStore: ObservableObject {
     @Published var isRefreshing = false
 
     private let cacheKey = "telefam_stories_feed_cache_v1"
+    private let etagKey = "telefam_stories_feed_etag_v1"
 
     init() {
         loadFromCache()
@@ -300,19 +328,43 @@ final class StoriesStore: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: cacheKey),
               let decoded = try? JSONDecoder().decode(StoryFeedResponseDTO.self, from: data) else { return }
         allStories = decoded.items
+        StoryMediaCache.shared.prefetchStories(decoded.items)
     }
 
     func refreshFeed(authClient: TelefamAuthClient) async {
         guard let url = URL(string: "\(authClient.baseURLString)/v1/stories/feed?includeSeen=true"),
-              let req = authClient.authorizedRequest(url: url, method: "GET") else { return }
+              var req = authClient.authorizedRequest(url: url, method: "GET") else { return }
+        if let etag = UserDefaults.standard.string(forKey: etagKey), !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
             let (data, res) = try await URLSession.shared.data(for: req)
-            guard let http = res as? HTTPURLResponse, http.statusCode == 200 else { return }
+            guard let http = res as? HTTPURLResponse else { return }
+            if http.statusCode == 304 {
+                StoryMediaCache.shared.prefetchStories(allStories)
+                return
+            }
+            guard http.statusCode == 200 else { return }
+            if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                UserDefaults.standard.set(etag, forKey: etagKey)
+            }
             let decoded = try JSONDecoder().decode(StoryFeedResponseDTO.self, from: data)
-            allStories = decoded.items
+            let isUploadingNow: Bool = {
+                switch uploadState {
+                case .uploading, .processing: return true
+                default: return false
+                }
+            }()
+            if isUploadingNow {
+                let locals = allStories.filter { $0.isUploadingLocally }
+                allStories = locals + decoded.items.filter { $0.isLocalOptimistic != true }
+            } else {
+                allStories = decoded.items
+            }
             UserDefaults.standard.set(data, forKey: cacheKey)
+            StoryMediaCache.shared.prefetchStories(allStories)
         } catch {}
     }
 
@@ -350,9 +402,97 @@ final class StoriesStore: ObservableObject {
         linkUrl: String?,
         linkLabel: String?,
         musicTrack: StoryMusicTrackDTO?,
-        customAudienceIds: [String]
+        customAudienceIds: [String],
+        ownerId: String = "me",
+        ownerDisplayName: String = "You",
+        ownerUsername: String = "you"
     ) {
         let cover = slides.first?.image
+        let localStoryId = "local_\(UUID().uuidString)"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        // Insert optimistic local owner story immediately for zero-wait preview
+        let optimisticItems: [StoryItemDTO] = slides.enumerated().map { idx, slide in
+            let kind: String = {
+                switch slide.mode {
+                case .text: return "TEXT"
+                case .videos: return "VIDEO"
+                default: return slide.videoURL != nil ? "VIDEO" : "PHOTO"
+                }
+            }()
+            let overlaysData = (try? JSONEncoder().encode(slide.overlays)) ?? Data("[]".utf8)
+            let overlaysJson = String(data: overlaysData, encoding: .utf8) ?? "[]"
+            let localMediaUrl: String? = {
+                if kind == "VIDEO" { return slide.videoURL?.absoluteString }
+                if kind == "PHOTO", let img = slide.image, let jpeg = img.jpegData(compressionQuality: 0.78) {
+                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("story_local_\(localStoryId)_\(idx).jpg")
+                    try? jpeg.write(to: tempURL)
+                    return tempURL.absoluteString
+                }
+                return nil
+            }()
+            return StoryItemDTO(
+                id: "\(localStoryId)_\(idx)",
+                storyId: localStoryId,
+                sortOrder: idx,
+                mediaKind: kind,
+                naturalWidth: slide.naturalWidth,
+                naturalHeight: slide.naturalHeight,
+                durationMs: slide.durationMs,
+                trimStartMs: slide.trimStartMs,
+                trimEndMs: slide.trimEndMs,
+                mediaUrl: localMediaUrl,
+                hlsUrl: nil,
+                audioFallbackUrl: nil,
+                thumbnailUrl: kind == "PHOTO" ? localMediaUrl : nil,
+                captionUrl: nil,
+                textBody: slide.textBody.isEmpty ? nil : slide.textBody,
+                textBgId: slide.textBgId,
+                textColorHex: slide.textColorHex,
+                textFontId: slide.textFontId,
+                overlaysJson: overlaysJson,
+                processingState: "UPLOADING",
+                isViewed: false,
+                isLiked: false,
+                viewsCount: 0,
+                likesCount: 0,
+                createdAtEpochMs: nowMs
+            )
+        }
+        let optimisticGroup = StoryGroupDTO(
+            storyId: localStoryId,
+            ownerId: ownerId,
+            ownerDisplayName: ownerDisplayName.isEmpty ? "You" : ownerDisplayName,
+            ownerUsername: ownerUsername.isEmpty ? "you" : ownerUsername,
+            ownerAvatarUrl: nil,
+            ownerOnline: true,
+            isOwner: true,
+            isMutualFriend: false,
+            isFollowing: false,
+            visibility: visibility.rawValue,
+            expiresHours: expiresHours,
+            status: "UPLOADING",
+            aiLabeled: aiLabeled,
+            locationLabel: locationLabel?.isEmpty == true ? nil : locationLabel,
+            linkUrl: (linkUrl.map(StoryCatalog.isValidHttpsLink) == true) ? linkUrl : nil,
+            linkLabel: linkLabel?.isEmpty == true ? nil : linkLabel,
+            musicTitle: musicTrack?.title,
+            musicArtist: musicTrack?.artist,
+            musicPreviewUrl: musicTrack?.previewUrl,
+            musicArtworkUrl: musicTrack?.artworkUrl,
+            createdAtEpochMs: nowMs,
+            expiresAtEpochMs: nowMs + Int64(expiresHours) * 3_600_000,
+            allViewed: false,
+            firstUnseenIndex: 0,
+            customAudienceIds: customAudienceIds,
+            items: optimisticItems,
+            moderationStatus: nil,
+            moderationReason: nil,
+            moderationCategories: nil,
+            appealStatus: nil,
+            isLocalOptimistic: true
+        )
+        allStories = [optimisticGroup] + allStories.filter { $0.isLocalOptimistic != true }
         uploadState = .uploading(progress: 0.08, coverImage: cover)
 
         Task {
@@ -474,6 +614,7 @@ final class StoriesStore: ObservableObject {
     }
 
     func markViewed(authClient: TelefamAuthClient, itemId: String) async {
+        guard !itemId.hasPrefix("local_") else { return }
         for gIdx in allStories.indices {
             if let iIdx = allStories[gIdx].items.firstIndex(where: { $0.id == itemId }) {
                 allStories[gIdx].items[iIdx].isViewed = true
@@ -482,9 +623,36 @@ final class StoriesStore: ObservableObject {
                 allStories[gIdx].firstUnseenIndex = nextUnseen ?? 0
             }
         }
+        let persisted = allStories.filter { $0.isLocalOptimistic != true }
+        if let encoded = try? JSONEncoder().encode(StoryFeedResponseDTO(items: persisted)) {
+            UserDefaults.standard.set(encoded, forKey: cacheKey)
+        }
         guard let url = URL(string: "\(authClient.baseURLString)/v1/stories/items/\(itemId)/view"),
               let req = authClient.authorizedRequest(url: url, method: "POST") else { return }
         _ = try? await URLSession.shared.data(for: req)
+    }
+
+    func submitAppeal(authClient: TelefamAuthClient, storyId: String, note: String) async -> Result<String, Error> {
+        let trimmed = String(note.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+        guard let url = URL(string: "\(authClient.baseURLString)/v1/stories/\(storyId)/appeal"),
+              var req = authClient.authorizedRequest(url: url, method: "POST") else {
+            return .failure(URLError(.badURL))
+        }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        do {
+            req.httpBody = try JSONEncoder().encode(StoryAppealRequestDTO(note: trimmed))
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return .failure(URLError(.badServerResponse))
+            }
+            let decoded = try JSONDecoder().decode(StoryAppealResponseDTO.self, from: data)
+            if let idx = allStories.firstIndex(where: { $0.storyId == storyId }) {
+                allStories[idx].appealStatus = decoded.status
+            }
+            return .success(decoded.status)
+        } catch {
+            return .failure(error)
+        }
     }
 
     func toggleLike(authClient: TelefamAuthClient, itemId: String) async -> Bool? {
@@ -538,6 +706,11 @@ final class StoriesStore: ObservableObject {
     }
 
     func deleteStory(authClient: TelefamAuthClient, storyId: String) async {
+        if storyId.hasPrefix("local_") {
+            allStories.removeAll(where: { $0.storyId == storyId })
+            uploadState = .idle
+            return
+        }
         guard let url = URL(string: "\(authClient.baseURLString)/v1/stories/\(storyId)"),
               let req = authClient.authorizedRequest(url: url, method: "DELETE") else { return }
         _ = try? await URLSession.shared.data(for: req)
@@ -572,5 +745,7 @@ final class StoriesStore: ObservableObject {
         mutualFriends = []
         uploadState = .idle
         UserDefaults.standard.removeObject(forKey: cacheKey)
+        UserDefaults.standard.removeObject(forKey: etagKey)
+        StoryMediaCache.shared.clearAll()
     }
 }

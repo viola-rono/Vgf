@@ -21,13 +21,11 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +67,7 @@ fun StoryCardsRail(
     uploadState: StoryUploadProgress?,
     onCreateStory: () -> Unit,
     onOpenStory: (StoryGroupModel) -> Unit,
+    onOpenModerationModal: ((StoryGroupModel) -> Unit)? = null,
     onRetryUpload: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -93,6 +92,7 @@ fun StoryCardsRail(
                 isDark = isDark,
                 onCreateStory = onCreateStory,
                 onOpenOwnerStory = { ownerStory?.let(onOpenStory) },
+                onOpenModerationModal = { ownerStory?.let { onOpenModerationModal?.invoke(it) } },
                 onRetryUpload = onRetryUpload
             )
         }
@@ -116,17 +116,15 @@ private fun OwnerStoryCard(
     isDark: Boolean,
     onCreateStory: () -> Unit,
     onOpenOwnerStory: () -> Unit,
+    onOpenModerationModal: (() -> Unit)? = null,
     onRetryUpload: (() -> Unit)?
 ) {
     val cardShape = RoundedCornerShape(18.dp)
     val cardBg = if (isDark) Color(0xFF141418) else Color(0xFFF3F4F6)
     val borderColor = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
-    val isUploading = uploadState?.state == StoryUploadState.UPLOADING || uploadState?.state == StoryUploadState.PROCESSING
     val isFailed = uploadState?.state == StoryUploadState.FAILED
-    val animatedProgress by animateFloatAsState(
-        targetValue = uploadState?.progress?.coerceIn(0f, 1f) ?: 0f,
-        label = "story_upload_progress"
-    )
+    val hasWarning = ownerStory?.isFlagged == true
+    val isRemoved = ownerStory?.isRemovedByModeration == true
 
     val previewItem = ownerStory?.previewItem
 
@@ -137,18 +135,20 @@ private fun OwnerStoryCard(
             .clip(cardShape)
             .background(cardBg)
             .border(
-                width = if (isUploading || ownerStory != null) 2.dp else 1.dp,
+                width = if (ownerStory != null || isFailed) 2.dp else 1.dp,
                 brush = when {
-                    isFailed -> Brush.linearGradient(listOf(Color(0xFFEF4444), Color(0xFFB91C1C)))
-                    isUploading || ownerStory != null -> Brush.linearGradient(listOf(TelefamRedBright, TelefamRed))
+                    isRemoved || isFailed -> Brush.linearGradient(listOf(Color(0xFFEF4444), Color(0xFFB91C1C)))
+                    hasWarning -> Brush.linearGradient(listOf(Color(0xFFFBBF24), Color(0xFFD97706)))
+                    ownerStory != null -> Brush.linearGradient(listOf(TelefamRedBright, TelefamRed))
                     else -> Brush.linearGradient(listOf(borderColor, borderColor))
                 },
                 shape = cardShape
             )
             .clickable {
                 when {
-                    isFailed && onRetryUpload != null -> onRetryUpload()
-                    ownerStory != null -> onOpenOwnerStory()
+                    isRemoved && onOpenModerationModal != null -> onOpenModerationModal()
+                    isFailed && ownerStory == null && onRetryUpload != null -> onRetryUpload()
+                    ownerStory != null -> onOpenOwnerStory() // Instant local playback even while uploading silently
                     else -> onCreateStory()
                 }
             }
@@ -156,10 +156,10 @@ private fun OwnerStoryCard(
             .semantics { contentDescription = "Your story" }
     ) {
         when {
-            !uploadState?.coverUri.isNullOrBlank() && (isUploading || isFailed) -> {
+            !uploadState?.coverUri.isNullOrBlank() && isFailed -> {
                 AsyncImage(
                     model = uploadState?.coverUri,
-                    contentDescription = "Uploading story",
+                    contentDescription = "Your story",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -193,53 +193,59 @@ private fun OwnerStoryCard(
                     Brush.verticalGradient(
                         0.0f to Color.Black.copy(alpha = 0.2f),
                         0.55f to Color.Transparent,
-                        1.0f to Color.Black.copy(alpha = if (isUploading || isFailed) 0.72f else 0.62f)
+                        1.0f to Color.Black.copy(alpha = if (isFailed) 0.72f else 0.62f)
                     )
                 )
         )
 
-        // Rounding upload ring in center when uploading or processing
-        if (isUploading) {
+        // Show quiet retry affordance ONLY on permanent upload failure (zero spinners on Home!)
+        if (isFailed) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .size(52.dp)
-                    .background(Color.Black.copy(alpha = 0.58f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(
-                    progress = { animatedProgress.coerceAtLeast(0.12f) },
-                    modifier = Modifier.size(44.dp),
-                    color = TelefamRedBright,
-                    trackColor = Color.White.copy(alpha = 0.25f),
-                    strokeWidth = 3.5.dp
-                )
-                Icon(
-                    imageVector = LucideIcons.UploadCloud,
-                    contentDescription = "Uploading",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        } else if (isFailed) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(48.dp)
-                    .background(Color(0xFFDC2626).copy(alpha = 0.9f), CircleShape),
+                    .size(44.dp)
+                    .background(Color(0xFFDC2626).copy(alpha = 0.88f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = LucideIcons.RefreshCw,
                     contentDescription = "Retry upload",
                     tint = Color.White,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
 
+        // Top-left moderation warning/removed badge for owner
+        if (hasWarning || isRemoved) {
+            val badgeColor = if (isRemoved) TelefamRed else Color(0xFFF59E0B)
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .clickable { onOpenModerationModal?.invoke() }
+                    .testTag("owner_story_moderation_badge"),
+                shape = RoundedCornerShape(8.dp),
+                color = badgeColor
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(LucideIcons.AlertCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                    Text(
+                        text = if (isRemoved) "Removed" else "Warning",
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
         // Top-right quick add (+) button when owner already has a story
-        if (ownerStory != null && !isUploading) {
+        if (ownerStory != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -274,7 +280,7 @@ private fun OwnerStoryCard(
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (ownerStory == null && !isUploading && !isFailed) {
+            if (ownerStory == null && !isFailed) {
                 Box(
                     modifier = Modifier
                         .size(34.dp)
@@ -296,8 +302,6 @@ private fun OwnerStoryCard(
             }
             Text(
                 text = when {
-                    uploadState?.state == StoryUploadState.PROCESSING -> "Processing"
-                    isUploading -> "Uploading"
                     isFailed -> "Retry"
                     ownerStory != null -> "Your story"
                     else -> "Create"
@@ -461,12 +465,40 @@ private fun StoryCardPreviewMedia(
                 modifier = Modifier.padding(horizontal = 10.dp)
             )
         }
+    } else if (item.mediaKind == "VIDEO" && item.thumbnailUrl.isNullOrBlank()) {
+        // Polished gradient card while server FFmpeg extracts the video thumbnail (avoids harsh black box)
+        Box(
+            modifier = modifier.background(
+                Brush.linearGradient(listOf(Color(0xFF2B2036), Color(0xFF171722), Color(0xFF261824)))
+            ),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .background(Color.White.copy(alpha = 0.14f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = LucideIcons.Video,
+                    contentDescription = "Video story",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     } else {
-        AsyncImage(
-            model = item.thumbnailUrl ?: item.mediaUrl,
-            contentDescription = "Story preview",
-            contentScale = ContentScale.Crop,
-            modifier = modifier
-        )
+        Box(
+            modifier = modifier.background(
+                Brush.linearGradient(listOf(Color(0xFF23202B), Color(0xFF16161C)))
+            )
+        ) {
+            AsyncImage(
+                model = item.thumbnailUrl ?: item.mediaUrl,
+                contentDescription = "Story preview",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 }

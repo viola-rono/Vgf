@@ -146,4 +146,56 @@ class StoriesTest {
         )
         assertEquals(18_000L, trimmedVideo.effectivePlaybackDurationMs)
     }
+
+    @Test
+    fun `moderation warning and removal expose plain language notices without risk score`() {
+        val passed = sampleGroup("p1", "u1", isOwner = true, items = listOf(sampleItem("ip1")))
+        assertFalse(passed.isFlagged)
+        assertFalse(passed.isRemovedByModeration)
+        assertFalse(passed.hasModerationWarning)
+
+        val flagged = passed.copy(
+            storyId = "f1",
+            moderationStatus = "FLAGGED",
+            moderationReason = "Flagged for possible violations",
+            moderationCategories = listOf("violence")
+        )
+        assertTrue(flagged.isFlagged)
+        assertFalse(flagged.isRemovedByModeration)
+        assertTrue(flagged.hasModerationWarning)
+        assertEquals("Content warning", flagged.plainModerationTitle)
+        assertEquals("Flagged for possible violations", flagged.plainModerationNotice)
+
+        val removedVideo = passed.copy(
+            storyId = "r1",
+            moderationStatus = "REJECTED",
+            moderationReason = null,
+            moderationCategories = listOf("violence/graphic"),
+            appealStatus = "PENDING",
+            items = listOf(sampleItem("rv1", "r1", mediaKind = "VIDEO"))
+        )
+        assertFalse(removedVideo.isFlagged)
+        assertTrue(removedVideo.isRemovedByModeration)
+        assertTrue(removedVideo.hasModerationWarning)
+        assertEquals("Video removed", removedVideo.plainModerationTitle)
+        assertEquals("Video removed because of violations", removedVideo.plainModerationNotice)
+        assertEquals("PENDING", removedVideo.appealStatus)
+    }
+
+    @Test
+    fun `optimistic local owner story ranks first while uploading and keeps video thumbnail null`() {
+        val other = sampleGroup("other", "u2", isMutualFriend = true, createdAt = 999L, items = listOf(sampleItem("io", "other")))
+        val optimisticVideo = sampleGroup(
+            storyId = "local_tag1",
+            ownerId = "owner",
+            isOwner = true,
+            createdAt = 100L,
+            items = listOf(sampleItem("local_tag1_0", "local_tag1", mediaKind = "VIDEO"))
+        ).copy(isLocalOptimistic = true, status = "UPLOADING")
+
+        val ranked = StoryFeedRanker.rankForHome(listOf(other, optimisticVideo), includeSeen = false)
+        assertEquals("local_tag1", ranked.first().storyId)
+        assertTrue(ranked.first().isLocalOptimistic)
+        assertEquals(null, ranked.first().previewItem?.thumbnailUrl)
+    }
 }

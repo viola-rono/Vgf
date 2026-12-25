@@ -50,7 +50,8 @@ class SchemaRlsConsistencyTest {
         val root = resolveBackendRoot()
         val migration = File(root, "migrations/012_schema_rls_grants_and_media_repair.sql").readText() + "\n" +
             File(root, "migrations/013_chat_privacy_and_message_requests.sql").readText() + "\n" +
-            File(root, "migrations/014_stories_and_media_pipeline.sql").readText()
+            File(root, "migrations/014_stories_and_media_pipeline.sql").readText() + "\n" +
+            File(root, "migrations/015_story_moderation_appeals.sql").readText()
 
         val requiredTables = listOf(
             "user_nicknames",
@@ -75,7 +76,8 @@ class SchemaRlsConsistencyTest {
             "story_reports",
             "story_processing_jobs",
             "story_media_fingerprints",
-            "story_moderation_events"
+            "story_moderation_events",
+            "story_moderation_appeals"
         )
 
         for (table in requiredTables) {

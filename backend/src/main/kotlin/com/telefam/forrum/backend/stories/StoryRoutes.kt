@@ -143,6 +143,7 @@ data class StoryItemWireDto(
     val trimEndMs: Long,
     val mediaUrl: String? = null,
     val hlsUrl: String? = null,
+    val audioFallbackUrl: String? = null,
     val thumbnailUrl: String? = null,
     val captionUrl: String? = null,
     val textBody: String? = null,
@@ -185,6 +186,10 @@ data class StoryGroupWireDto(
     val allViewed: Boolean,
     val firstUnseenIndex: Int,
     val customAudienceIds: List<String> = emptyList(),
+    val moderationStatus: String? = null,
+    val moderationReason: String? = null,
+    val moderationCategories: List<String> = emptyList(),
+    val appealStatus: String? = null,
     val items: List<StoryItemWireDto>
 )
 
@@ -252,6 +257,16 @@ data class StoryMuteResponse(
 @Serializable
 data class StoryReportResponse(
     val reportId: String
+)
+
+@Serializable
+data class StoryAppealRequest(
+    val note: String = ""
+)
+
+@Serializable
+data class StoryAppealResponse(
+    val status: String
 )
 
 fun Application.installStoryRoutes(
@@ -323,8 +338,31 @@ fun Application.installStoryRoutes(
             allViewed = group.allItemsViewed,
             firstUnseenIndex = group.firstUnseenIndex,
             customAudienceIds = group.customAudienceIds.map { it.toString() },
+            moderationStatus = if (group.isOwner) group.moderationStatus else null,
+            moderationReason = if (group.isOwner) {
+                val hasVideo = group.items.any { it.mediaKind == "VIDEO" }
+                when (group.moderationStatus) {
+                    "REJECTED" -> if (hasVideo) "Video removed because of violations" else "Story removed because of violations"
+                    "FLAGGED" -> if (hasVideo) "Video flagged for possible violations" else "Story flagged for possible violations"
+                    else -> null
+                }
+            } else null,
+            moderationCategories = if (group.isOwner) {
+                runCatching {
+                    json.parseToJsonElement(group.moderationCategoriesJson).jsonArray.map { it.jsonPrimitive.content }
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            },
+            appealStatus = if (group.isOwner) group.appealStatus else null,
             items = group.items.map { item ->
                 val rawMediaKey = item.processedMediaKey ?: item.originalStorageKey
+                // For VIDEO, only serve a real extracted JPEG thumbnail (never point image loaders at raw MP4!).
+                val thumbKey = if (item.mediaKind == "VIDEO") item.thumbnailKey else (item.thumbnailKey ?: rawMediaKey)
+                val audioFallbackKey = item.hlsPlaylistKey
+                    ?.takeIf { !storage.isS3Enabled && it.endsWith("master.m3u8") }
+                    ?.replace("master.m3u8", "audio/stream.m3u8")
+                    ?.takeIf { storage.readLocalObject(it) != null }
                 StoryItemWireDto(
                     id = item.id.toString(),
                     storyId = item.storyId.toString(),
@@ -337,7 +375,8 @@ fun Application.installStoryRoutes(
                     trimEndMs = item.trimEndMs,
                     mediaUrl = storage.signReadUrl(rawMediaKey)?.url,
                     hlsUrl = storage.signReadUrl(item.hlsPlaylistKey)?.url,
-                    thumbnailUrl = storage.signReadUrl(item.thumbnailKey ?: rawMediaKey)?.url,
+                    audioFallbackUrl = storage.signReadUrl(audioFallbackKey)?.url,
+                    thumbnailUrl = storage.signReadUrl(thumbKey)?.url,
                     captionUrl = storage.signReadUrl(item.captionVttKey)?.url,
                     textBody = item.textBody,
                     textBgId = item.textBgId,
@@ -431,15 +470,23 @@ fun Application.installStoryRoutes(
                 call.response.header(HttpHeaders.CacheControl, "private, max-age=300")
                 if (key.endsWith(".m3u8")) {
                     val parentPrefix = key.substringBeforeLast('/', "")
+                    val uriAttrRegex = Regex("""URI="([^"]+)"""")
                     val rewritten = bytes.toString(Charsets.UTF_8)
                         .lineSequence()
                         .joinToString("\n") { line ->
                             val trimmed = line.trim()
-                            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                                line
-                            } else {
-                                val segKey = if (parentPrefix.isNotEmpty()) "$parentPrefix/$trimmed" else trimmed
-                                storage.signReadUrl(segKey, ttlSeconds = 900L)?.url ?: line
+                            when {
+                                trimmed.isEmpty() -> line
+                                trimmed.startsWith("#") -> uriAttrRegex.replace(line) { m ->
+                                    val rel = m.groupValues[1]
+                                    val segKey = if (parentPrefix.isNotEmpty()) "$parentPrefix/$rel" else rel
+                                    val signed = storage.signReadUrl(segKey, ttlSeconds = 900L)?.url ?: rel
+                                    """URI="$signed""""
+                                }
+                                else -> {
+                                    val segKey = if (parentPrefix.isNotEmpty()) "$parentPrefix/$trimmed" else trimmed
+                                    storage.signReadUrl(segKey, ttlSeconds = 900L)?.url ?: line
+                                }
                             }
                         }
                     call.respondBytes(rewritten.toByteArray(Charsets.UTF_8), contentType)
@@ -513,6 +560,16 @@ fun Application.installStoryRoutes(
                 if (!allowLimit(call, "STORIES_FEED_USER", userId, 60L, 60)) return@get
                 val includeSeen = call.request.queryParameters["includeSeen"]?.toBooleanStrictOrNull() ?: true
                 val feed = storyDb.getRankedFeed(userId, includeSeen = includeSeen)
+                val fingerprint = feed.joinToString("|") { g ->
+                    val itemsSig = g.items.joinToString(",") { i -> "${i.id}:${i.processingState}:${i.isViewedByViewer}:${i.thumbnailKey != null}:${i.hlsPlaylistKey != null}:${i.viewsCount}:${i.likesCount}" }
+                    "${g.storyId}:${g.moderationStatus}:${g.appealStatus}:$itemsSig"
+                }
+                val etag = "\"${java.security.MessageDigest.getInstance("SHA-256").digest(fingerprint.toByteArray()).take(12).joinToString("") { "%02x".format(it) }}\""
+                call.response.header(HttpHeaders.ETag, etag)
+                call.response.header(HttpHeaders.CacheControl, "private, max-age=15, stale-while-revalidate=60")
+                if (call.request.header(HttpHeaders.IfNoneMatch) == etag) {
+                    return@get call.respond(HttpStatusCode.NotModified)
+                }
                 call.respond(HttpStatusCode.OK, StoryFeedResponse(feed.map(::toWire)))
             }
 
@@ -600,6 +657,20 @@ fun Application.installStoryRoutes(
                 val ok = storyDb.softDeleteStory(userId, storyId)
                 if (!ok) return@delete call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Story not found."))
                 call.respond(HttpStatusCode.OK, StoryOkResponse(ok = true))
+            }
+
+            post("/{storyId}/appeal") {
+                val userId = authenticate(call) ?: return@post
+                if (!allowLimit(call, "STORIES_ENGAGE_USER", userId, 60L, 10)) return@post
+                val storyId = runCatching { UUID.fromString(call.parameters["storyId"]) }.getOrNull()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("INVALID_ID", "Invalid story id."))
+                val req = runCatching { call.receive<StoryAppealRequest>() }.getOrDefault(StoryAppealRequest())
+                val status = storyDb.submitModerationAppeal(userId, storyId, req.note)
+                    ?: return@post call.respond(HttpStatusCode.NotFound, ApiErrorResponse("NOT_FOUND", "Story not found."))
+                if (status == "NOT_FLAGGED") {
+                    return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse("NOT_APPEALABLE", "Story is not flagged."))
+                }
+                call.respond(HttpStatusCode.OK, StoryAppealResponse(status = status))
             }
 
             post("/items/{itemId}/view") {

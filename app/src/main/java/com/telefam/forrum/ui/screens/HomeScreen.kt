@@ -43,7 +43,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -240,6 +243,7 @@ fun HomeScreen(
     val dividerColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.07f)
     val headerCircleFill = if (isDark) Color(0xFF121216) else Color(0xFFF3F3F6)
     val headerCircleBorder = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.09f)
+    var moderationModalGroup by remember { mutableStateOf<com.telefam.forrum.data.stories.StoryGroupModel?>(null) }
 
     // Back handling: close top-bar view first, then return to Home tab.
     BackHandler(enabled = uiState.headerDestination != null || uiState.selectedTab != MainTab.HOME) {
@@ -391,6 +395,7 @@ fun HomeScreen(
                                     uploadState = uiState.storyUploadState,
                                     onCreateStory = onOpenStoryCreator,
                                     onOpenStory = onOpenStoryViewer,
+                                    onOpenModerationModal = { flagged -> moderationModalGroup = flagged },
                                     onRetryUpload = onOpenStoryCreator
                                 )
                                 HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
@@ -601,32 +606,39 @@ fun HomeScreen(
         }
 
         val viewerIndex = uiState.activeStoryViewerIndex
-        if (viewerIndex != null && storyRepository != null) {
-            val rankedGroups = remember(uiState.stories) {
-                com.telefam.forrum.data.stories.StoryFeedRanker.rankForHome(uiState.stories, includeSeen = false)
-            }
-            if (rankedGroups.isNotEmpty()) {
-                com.telefam.forrum.ui.stories.StoryViewerScreen(
-                    storyGroups = rankedGroups,
-                    initialGroupIndex = viewerIndex,
-                    ownerAvatarUrl = null,
-                    mutualFriends = uiState.storyMutualFriends,
-                    decodeOverlays = storyRepository::decodeOverlays,
-                    onMarkViewed = { itemId -> storyRepository.markViewed(itemId) },
-                    onToggleLike = { itemId -> storyRepository.toggleLike(itemId).map { it.liked } },
-                    onListViewers = storyRepository::listViewers,
-                    onListLikers = storyRepository::listLikers,
-                    onReplyToInbox = onReplyToStoryInInbox,
-                    onUpdatePrivacy = storyRepository::updatePrivacy,
+        val viewerSnapshot = uiState.activeStoryViewerSnapshot
+        if (viewerIndex != null && viewerSnapshot.isNotEmpty() && storyRepository != null) {
+            com.telefam.forrum.ui.stories.StoryViewerScreen(
+                storyGroups = viewerSnapshot,
+                initialGroupIndex = viewerIndex,
+                ownerAvatarUrl = uiState.ownerAvatarUrl,
+                mutualFriends = uiState.storyMutualFriends,
+                decodeOverlays = storyRepository::decodeOverlays,
+                onMarkViewed = { itemId -> storyRepository.markViewed(itemId) },
+                onToggleLike = { itemId -> storyRepository.toggleLike(itemId).map { it.liked } },
+                onListViewers = storyRepository::listViewers,
+                onListLikers = storyRepository::listLikers,
+                onReplyToInbox = onReplyToStoryInInbox,
+                onUpdatePrivacy = storyRepository::updatePrivacy,
+                onDeleteStory = storyRepository::deleteStory,
+                onMuteUser = { uid -> storyRepository.muteUser(uid, muted = true) },
+                onBlockUser = onBlockStoryUser,
+                onReportItem = { itemId, reason -> storyRepository.reportItem(itemId, reason, "") },
+                onSubmitAppeal = storyRepository::submitAppeal,
+                onFeedback = onShowTransientMessage,
+                onClose = onCloseStoryViewer
+            )
+        }
+
+        moderationModalGroup?.let { flaggedGroup ->
+            if (storyRepository != null) {
+                com.telefam.forrum.ui.stories.StoryModerationModal(
+                    group = flaggedGroup,
+                    onSubmitAppeal = storyRepository::submitAppeal,
                     onDeleteStory = storyRepository::deleteStory,
-                    onMuteUser = { uid -> storyRepository.muteUser(uid, muted = true) },
-                    onBlockUser = onBlockStoryUser,
-                    onReportItem = { itemId, reason -> storyRepository.reportItem(itemId, reason, "") },
                     onFeedback = onShowTransientMessage,
-                    onClose = onCloseStoryViewer
+                    onDismiss = { moderationModalGroup = null }
                 )
-            } else {
-                LaunchedEffect(Unit) { onCloseStoryViewer() }
             }
         }
 

@@ -1,9 +1,11 @@
 package com.telefam.forrum.data.stories
 
 import com.squareup.moshi.JsonClass
+import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
+import retrofit2.http.Header
 import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -96,6 +98,12 @@ data class StoryOkResponse(val ok: Boolean = true)
 @JsonClass(generateAdapter = true)
 data class StoryReportResponse(val reportId: String)
 
+@JsonClass(generateAdapter = true)
+data class StoryAppealRequest(val note: String = "")
+
+@JsonClass(generateAdapter = true)
+data class StoryAppealResponse(val status: String)
+
 interface TelefamStoryApi {
     @POST("v1/stories/uploads/presign")
     suspend fun presignUpload(@Body request: PresignStoryUploadRequest): PresignStoryUploadResponse
@@ -104,7 +112,10 @@ interface TelefamStoryApi {
     suspend fun createStory(@Body request: CreateStoryRequest): StoryGroupModel
 
     @GET("v1/stories/feed")
-    suspend fun getFeed(@Query("includeSeen") includeSeen: Boolean = true): StoryFeedResponse
+    suspend fun getFeed(
+        @Query("includeSeen") includeSeen: Boolean = true,
+        @Header("If-None-Match") ifNoneMatch: String? = null
+    ): Response<StoryFeedResponse>
 
     @GET("v1/stories/friends")
     suspend fun getMutualFriends(): StoryAudienceListResponse
@@ -147,4 +158,10 @@ interface TelefamStoryApi {
         @Path("itemId") itemId: String,
         @Body request: StoryReportRequest
     ): StoryReportResponse
+
+    @POST("v1/stories/{storyId}/appeal")
+    suspend fun submitAppeal(
+        @Path("storyId") storyId: String,
+        @Body request: StoryAppealRequest
+    ): StoryAppealResponse
 }
