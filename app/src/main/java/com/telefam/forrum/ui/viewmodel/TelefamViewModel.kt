@@ -3373,6 +3373,16 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
     val postApi: com.telefam.forrum.data.posts.TelefamPostApi
         get() = apiClient.postApi
 
+    val reelsApi: com.telefam.forrum.data.reels.TelefamReelsApi
+        get() = apiClient.reelsApi
+
+    val commentsApi: com.telefam.forrum.data.comments.TelefamCommentsApi
+        get() = apiClient.commentsApi
+
+    val reelsRealtimeClient: com.telefam.forrum.data.reels.ReelsRealtimeClient by lazy {
+        com.telefam.forrum.data.reels.ReelsRealtimeClient(apiClient)
+    }
+
     fun resolvePostDuplicate(postId: String, action: String, appealReason: String) {
         viewModelScope.launch {
             val res = runCatching {

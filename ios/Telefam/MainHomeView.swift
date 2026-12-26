@@ -66,7 +66,10 @@ struct MainHomeView: View {
     @StateObject private var chatsStore = ChatsStore()
     @StateObject private var storiesStore = StoriesStore()
     @StateObject private var postUploadService: PostUploadServiceIOS
+    @StateObject private var reelsStore: ReelsStoreIOS
     @ObservedObject private var pushManager = TelefamPushManager.shared
+    @State private var showReelsSearch = false
+    @State private var anchoredReelPostId: String? = nil
     @State private var activeChat: ChatConversationItem?
     @State private var showStoryCreator = false
     @State private var activeStoryGroupIndex: Int?
@@ -93,6 +96,7 @@ struct MainHomeView: View {
         self.onSignOut = onSignOut
         _selectedTab = State(initialValue: initialTab)
         _postUploadService = StateObject(wrappedValue: PostUploadServiceIOS(authClient: authClient))
+        _reelsStore = StateObject(wrappedValue: ReelsStoreIOS(authClient: authClient))
     }
 
     private var screenBg: Color {
@@ -127,8 +131,9 @@ struct MainHomeView: View {
                 let isFullBleedProfile = (selectedTab == .profile && headerDestination == nil)
                 let isFullBleedChats = (selectedTab == .chats && headerDestination == nil)
                 let isFullBleedPost = (selectedTab == .post && headerDestination == nil)
+                let isFullBleedReels = (selectedTab == .reels && headerDestination == nil)
 
-                if !isFullBleedProfile && !isFullBleedChats && !isFullBleedPost {
+                if !isFullBleedProfile && !isFullBleedChats && !isFullBleedPost && !isFullBleedReels {
                     // Header bar matching uploaded screenshot (no fake notification counts)
                     if let headerDest = headerDestination {
                         HStack(spacing: 6) {
@@ -191,7 +196,7 @@ struct MainHomeView: View {
                     Rectangle().fill(dividerColor).frame(height: 1)
                 }
 
-                if !isOnline && !isFullBleedProfile && !isFullBleedPost {
+                if !isOnline && !isFullBleedProfile && !isFullBleedPost && !isFullBleedReels {
                     Label("Offline mode — staying signed in until connection returns.", systemImage: "wifi.slash")
                         .font(.inter(12, weight: .medium))
                         .foregroundColor(.primary)
@@ -232,7 +237,8 @@ struct MainHomeView: View {
                             onOpenFollowing: {
                                 ownerSocialListKind = .following
                             },
-                            onAvatarUpdated: onAvatarUpdated
+                            onAvatarUpdated: onAvatarUpdated,
+                            onOpenReelVideo: { postId in anchoredReelPostId = postId }
                         )
                         if !isOnline {
                             Label("Offline mode — staying signed in until connection returns.", systemImage: "wifi.slash")
@@ -272,6 +278,22 @@ struct MainHomeView: View {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 selectedTab = .home
                                 headerDestination = nil
+                            }
+                        }
+                    )
+                } else if isFullBleedReels {
+                    ReelsViewIOS(
+                        ownerUserId: ownerUserId,
+                        store: reelsStore,
+                        onOpenSearch: { showReelsSearch = true },
+                        onOpenCreatorProfile: { uid, name, uname in
+                            openUserProfile(UserProfileRoute(userId: uid, username: uname, seedDisplayName: name))
+                        },
+                        onOpenCreatorStory: { uid in
+                            let ranked = storiesStore.rankedHomeStories
+                            if let idx = ranked.firstIndex(where: { $0.ownerId == uid }) {
+                                activeStoryViewerSnapshot = ranked
+                                activeStoryGroupIndex = idx
                             }
                         }
                     )
@@ -469,7 +491,8 @@ struct MainHomeView: View {
                     ownerUserId: ownerUserId,
                     route: topRoute,
                     onBack: { popUserProfile() },
-                    onOpenProfile: { nextRoute in openUserProfile(nextRoute) }
+                    onOpenProfile: { nextRoute in openUserProfile(nextRoute) },
+                    onOpenReelVideo: { postId in anchoredReelPostId = postId }
                 )
                 .id(topRoute.id)
                 .transition(.move(edge: .trailing))
@@ -586,6 +609,47 @@ struct MainHomeView: View {
                     await storiesStore.deleteStory(authClient: authClient, storyId: storyId)
                 }
             )
+        }
+        .fullScreenCover(isPresented: $showReelsSearch) {
+            ReelsSearchViewIOS(
+                store: reelsStore,
+                onClose: { showReelsSearch = false },
+                onSelectReel: { postId in
+                    showReelsSearch = false
+                    anchoredReelPostId = postId
+                }
+            )
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { anchoredReelPostId != nil },
+                set: { if !$0 { anchoredReelPostId = nil } }
+            )
+        ) {
+            if let pid = anchoredReelPostId {
+                ReelsViewIOS(
+                    ownerUserId: ownerUserId,
+                    store: reelsStore,
+                    startPostId: pid,
+                    onOpenSearch: {
+                        anchoredReelPostId = nil
+                        showReelsSearch = true
+                    },
+                    onOpenCreatorProfile: { uid, name, uname in
+                        anchoredReelPostId = nil
+                        openUserProfile(UserProfileRoute(userId: uid, username: uname, seedDisplayName: name))
+                    },
+                    onOpenCreatorStory: { uid in
+                        anchoredReelPostId = nil
+                        let ranked = storiesStore.rankedHomeStories
+                        if let idx = ranked.firstIndex(where: { $0.ownerId == uid }) {
+                            activeStoryViewerSnapshot = ranked
+                            activeStoryGroupIndex = idx
+                        }
+                    },
+                    onBack: { anchoredReelPostId = nil }
+                )
+            }
         }
         .task {
             authClient.startRealtimeStream()

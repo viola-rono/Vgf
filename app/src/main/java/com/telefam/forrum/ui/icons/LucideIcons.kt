@@ -1715,6 +1715,62 @@ object LucideIcons {
         }
     }
 
+    val MoreHorizontal: ImageVector by lazy {
+        lucideIcon("MoreHorizontal") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(5f, 12f)
+                moveTo(3.2f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 6.8f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 3.2f, 12f)
+                moveTo(10.2f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 13.8f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 10.2f, 12f)
+                moveTo(17.2f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 20.8f, 12f); arcTo(1.8f, 1.8f, 0f, true, true, 17.2f, 12f)
+            }
+        }
+    }
+
+    val BookmarkFilled: ImageVector by lazy {
+        lucideIcon("BookmarkFilled") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(19f, 21f)
+                lineTo(12f, 16f)
+                lineTo(5f, 21f)
+                lineTo(5f, 5f)
+                arcTo(2f, 2f, 0f, false, true, 7f, 3f)
+                lineTo(17f, 3f)
+                arcTo(2f, 2f, 0f, false, true, 19f, 5f)
+                close()
+            }
+        }
+    }
+
+    val RotateCw: ImageVector by lazy {
+        lucideIcon("RotateCw") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(21f, 12f)
+                arcTo(9f, 9f, 0f, true, true, 18.36f, 5.64f)
+                lineTo(21f, 8f)
+                moveTo(21f, 3f); lineTo(21f, 8f); lineTo(16f, 8f)
+            }
+        }
+    }
+
+    val ThumbsDown: ImageVector by lazy {
+        lucideIcon("ThumbsDown") {
+            path(stroke = SolidColor(Color.Black), strokeLineWidth = 2.0f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(17f, 14f); lineTo(17f, 2f)
+                moveTo(9f, 18.12f); lineTo(10f, 14f); lineTo(4.17f, 14f)
+                arcTo(2f, 2f, 0f, false, true, 2.25f, 11.44f)
+                lineTo(4.58f, 3.44f)
+                arcTo(2f, 2f, 0f, false, true, 6.5f, 2f)
+                lineTo(20f, 2f)
+                arcTo(2f, 2f, 0f, false, true, 22f, 4f)
+                lineTo(22f, 12f)
+                arcTo(2f, 2f, 0f, false, true, 20f, 14f)
+                lineTo(17f, 14f)
+                lineTo(13f, 22f)
+                arcTo(3f, 3f, 0f, false, true, 9f, 18.12f)
+            }
+        }
+    }
+
     private fun lucideIcon(
         name: String,
         buildBlock: ImageVector.Builder.() -> Unit

@@ -8,9 +8,11 @@ struct UserProfileView: View {
     let route: UserProfileRoute
     let onBack: () -> Void
     let onOpenProfile: (UserProfileRoute) -> Void
+    var onOpenReelVideo: (String) -> Void = { _ in }
 
     @State private var profile: PublicProfileDTO?
     @State private var backgroundImages: [UIImage] = []
+    @State private var userVideoTiles: [ProfileVideoTileIOS] = []
     @State private var isLoading: Bool = false
     @State private var isOffline: Bool = false
     @State private var errorMessage: String?
@@ -393,24 +395,12 @@ struct UserProfileView: View {
                     }
                     .padding(.horizontal, 16)
 
-                    // Coming Soon showcase
-                    VStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 16).fill(Color(red: 0.11, green: 0.13, blue: 0.19)).frame(width: 92, height: 68)
-                            Image(systemName: "play.fill").font(.system(size: 26)).foregroundColor(.telefamRed)
+                    ProfileVideosGridIOS(items: userVideoTiles, onTap: onOpenReelVideo)
+                        .padding(.top, 8)
+                        .task(id: p.userId) {
+                            let store = ReelsStoreIOS(authClient: authClient)
+                            userVideoTiles = await store.fetchUserVideos(userId: p.userId, saved: false)
                         }
-                        .padding(.top, 16)
-                        Text("Posts, Reels & Repost")
-                            .font(.inter(20, weight: .heavy))
-                        Text("Coming Soon")
-                            .font(.inter(20, weight: .heavy))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 34)
-                            .padding(.vertical, 10)
-                            .background(Color.telefamRed)
-                            .clipShape(Capsule())
-                    }
-                    .padding(.top, 8)
                 }
                 .offset(y: -38)
             }

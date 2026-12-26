@@ -121,7 +121,9 @@ fun UserProfileScreen(
     onSaveNickname: (String) -> Unit,
     onClearNickname: () -> Unit,
     onSetBlocked: (Boolean) -> Unit,
-    onOpenReport: () -> Unit
+    onOpenReport: () -> Unit,
+    reelsApi: com.telefam.forrum.data.reels.TelefamReelsApi? = null,
+    onOpenReelVideo: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -750,10 +752,30 @@ fun UserProfileScreen(
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(22.dp))
+                                Spacer(modifier = Modifier.height(14.dp))
 
-                                // Clapperboard Coming Soon showcase matching the uploaded reference image
-                                ClapperboardComingSoonSection()
+                                val targetId = profile.userId
+                                var userVideos by remember(targetId) {
+                                    mutableStateOf<List<com.telefam.forrum.data.reels.ProfileVideoTileDto>>(emptyList())
+                                }
+                                LaunchedEffect(targetId, activeTab, reelsApi) {
+                                    if (targetId.isNotBlank() && reelsApi != null && activeTab != ProfileContentTab.REPOST) {
+                                        runCatching {
+                                            val resp = reelsApi.getUserVideos(targetId, saved = false)
+                                            if (resp.isSuccessful) userVideos = resp.body()?.items.orEmpty()
+                                        }
+                                    }
+                                }
+                                if (activeTab != ProfileContentTab.REPOST) {
+                                    com.telefam.forrum.ui.components.ProfileVideosGrid(
+                                        items = userVideos,
+                                        onVideoClick = onOpenReelVideo,
+                                        emptyLabel = "No videos yet",
+                                        modifier = Modifier.padding(horizontal = 2.dp)
+                                    )
+                                } else {
+                                    ClapperboardComingSoonSection()
+                                }
                             }
                         }
                     }

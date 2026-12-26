@@ -335,6 +335,7 @@ fun Application.installPostRoutes(
                     "jpg", "jpeg" -> ContentType.Image.JPEG
                     "png" -> ContentType.Image.PNG
                     "webp" -> ContentType("image", "webp")
+                    "gif" -> ContentType.Image.GIF
                     "mp4" -> ContentType.Video.MP4
                     "mov" -> ContentType.Video.QuickTime
                     "webm" -> ContentType("video", "webm")
@@ -345,6 +346,30 @@ fun Application.installPostRoutes(
                     else -> ContentType.Application.OctetStream
                 }
                 call.response.header(HttpHeaders.CacheControl, "private, max-age=600")
+                call.response.header(HttpHeaders.AcceptRanges, "bytes")
+                if (call.request.queryParameters["download"] == "1") {
+                    val safeName = file.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"$safeName\"")
+                }
+                val fileLength = file.length()
+                val rangeHeader = call.request.header(HttpHeaders.Range)
+                if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=") && fileLength > 0L) {
+                    val spec = rangeHeader.removePrefix("bytes=").substringBefore(",").trim()
+                    val parts = spec.split("-")
+                    val start = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                    val end = parts.getOrNull(1)?.toLongOrNull()?.coerceAtMost(fileLength - 1L) ?: (fileLength - 1L)
+                    if (start in 0 until fileLength && start <= end) {
+                        val length = (end - start + 1L).toInt()
+                        val buf = ByteArray(length)
+                        java.io.RandomAccessFile(file, "r").use { raf ->
+                            raf.seek(start)
+                            raf.readFully(buf)
+                        }
+                        call.response.header(HttpHeaders.ContentRange, "bytes $start-$end/$fileLength")
+                        call.respondBytes(buf, contentType = ct, status = HttpStatusCode.PartialContent)
+                        return@get
+                    }
+                }
                 call.respondBytes(file.readBytes(), contentType = ct)
             }
 

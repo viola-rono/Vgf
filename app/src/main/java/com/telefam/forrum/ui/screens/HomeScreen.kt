@@ -225,6 +225,9 @@ fun HomeScreen(
     onBlockStoryUser: (String) -> Unit = {},
     postApi: com.telefam.forrum.data.posts.TelefamPostApi? = null,
     onResolvePostDuplicate: (String, String, String) -> Unit = { _, _, _ -> },
+    reelsApi: com.telefam.forrum.data.reels.TelefamReelsApi? = null,
+    reelsRealtimeClient: com.telefam.forrum.data.reels.ReelsRealtimeClient? = null,
+    commentsApi: com.telefam.forrum.data.comments.TelefamCommentsApi? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -257,6 +260,8 @@ fun HomeScreen(
     val headerCircleBorder = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.09f)
     var moderationModalGroup by remember { mutableStateOf<com.telefam.forrum.data.stories.StoryGroupModel?>(null) }
     var showPostUploadProgress by remember { mutableStateOf(false) }
+    var showReelsSearch by remember { mutableStateOf(false) }
+    var anchoredReelPostId by remember { mutableStateOf<String?>(null) }
     val postUploadState by com.telefam.forrum.data.posts.PostUploadTracker.state.collectAsState()
 
     // Back handling: close top-bar view first, then return to Home tab.
@@ -279,7 +284,8 @@ fun HomeScreen(
             val isOwnerProfileActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.PROFILE
             val isChatsTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.CHATS
             val isPostTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.POST
-            if (!isOwnerProfileActive && !isChatsTabActive && !isPostTabActive) {
+            val isReelsTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.REELS
+            if (!isOwnerProfileActive && !isChatsTabActive && !isPostTabActive && !isReelsTabActive) {
                 if (uiState.headerDestination == null) {
                     MainTopBar(
                         isDark = isDark,
@@ -302,7 +308,7 @@ fun HomeScreen(
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
             }
 
-            if (!uiState.isOnline && !isOwnerProfileActive && !isPostTabActive) {
+            if (!uiState.isOnline && !isOwnerProfileActive && !isPostTabActive && !isReelsTabActive) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -348,6 +354,8 @@ fun HomeScreen(
                             onApplyBackgroundCrop = onApplyBackgroundCrop,
                             onDeleteBackground = onDeleteBackground,
                             onMoveBackground = onMoveBackground,
+                            reelsApi = reelsApi,
+                            onOpenReelVideo = { postId -> anchoredReelPostId = postId },
                             modifier = Modifier.fillMaxSize()
                         )
                         if (!uiState.isOnline) {
@@ -404,6 +412,27 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxSize()
                         )
                     }
+                } else if (isReelsTabActive) {
+                    ReelsScreen(
+                        ownerUserId = uiState.session?.userId.orEmpty(),
+                        reelsApi = reelsApi,
+                        realtimeClient = reelsRealtimeClient,
+                        commentsApi = commentsApi,
+                        klipdropRepository = klipdropRepository,
+                        currentDisplayName = uiState.ownerDisplayName.ifBlank { uiState.profileName },
+                        currentUsername = uiState.ownerUsername,
+                        currentAvatarUrl = uiState.ownerAvatarUrl,
+                        onOpenSearch = { showReelsSearch = true },
+                        onOpenCreatorProfile = { uid, name, uname ->
+                            onOpenUserProfile(ContactUser(userId = uid, displayName = name, username = uname))
+                        },
+                        onOpenCreatorStory = { uid ->
+                            val match = uiState.stories.firstOrNull { it.ownerId == uid }
+                            if (match != null) onOpenStoryViewer(match)
+                        },
+                        onShowMessage = onShowTransientMessage,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 } else {
                     AnimatedContent(
                         targetState = Pair(uiState.headerDestination, uiState.selectedTab),
@@ -499,7 +528,58 @@ fun HomeScreen(
                 onSaveNickname = onSaveVisitedNickname,
                 onClearNickname = onClearVisitedNickname,
                 onSetBlocked = onSetVisitedBlocked,
-                onOpenReport = onOpenReportDialog
+                onOpenReport = onOpenReportDialog,
+                reelsApi = reelsApi,
+                onOpenReelVideo = { postId -> anchoredReelPostId = postId }
+            )
+        }
+
+        // Reels Search overlay (live suggestions + muted autoplay video cards)
+        if (showReelsSearch) {
+            BackHandler { showReelsSearch = false }
+            ReelsSearchScreen(
+                reelsApi = reelsApi,
+                onBack = { showReelsSearch = false },
+                onOpenReel = { postId ->
+                    showReelsSearch = false
+                    anchoredReelPostId = postId
+                },
+                onOpenCreator = { uid, name, uname ->
+                    showReelsSearch = false
+                    onOpenUserProfile(ContactUser(userId = uid, displayName = name, username = uname))
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Anchored full-screen Reels player launched from Search or Profile Videos grid
+        anchoredReelPostId?.let { startId ->
+            BackHandler { anchoredReelPostId = null }
+            ReelsScreen(
+                ownerUserId = uiState.session?.userId.orEmpty(),
+                reelsApi = reelsApi,
+                realtimeClient = reelsRealtimeClient,
+                commentsApi = commentsApi,
+                klipdropRepository = klipdropRepository,
+                currentDisplayName = uiState.ownerDisplayName.ifBlank { uiState.profileName },
+                currentUsername = uiState.ownerUsername,
+                currentAvatarUrl = uiState.ownerAvatarUrl,
+                initialStartPostId = startId,
+                onOpenSearch = {
+                    anchoredReelPostId = null
+                    showReelsSearch = true
+                },
+                onOpenCreatorProfile = { uid, name, uname ->
+                    anchoredReelPostId = null
+                    onOpenUserProfile(ContactUser(userId = uid, displayName = name, username = uname))
+                },
+                onOpenCreatorStory = { uid ->
+                    val match = uiState.stories.firstOrNull { it.ownerId == uid }
+                    if (match != null) onOpenStoryViewer(match)
+                },
+                onShowMessage = onShowTransientMessage,
+                onBackFromAnchor = { anchoredReelPostId = null },
+                modifier = Modifier.fillMaxSize()
             )
         }
 

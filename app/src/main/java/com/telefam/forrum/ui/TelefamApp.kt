@@ -236,7 +236,10 @@ fun TelefamApp(
                     onReplyToStoryInInbox = viewModel::replyToStoryInInbox,
                     onBlockStoryUser = viewModel::blockStoryUser,
                     postApi = viewModel.postApi,
-                    onResolvePostDuplicate = viewModel::resolvePostDuplicate
+                    onResolvePostDuplicate = viewModel::resolvePostDuplicate,
+                    reelsApi = viewModel.reelsApi,
+                    reelsRealtimeClient = viewModel.reelsRealtimeClient,
+                    commentsApi = viewModel.commentsApi
                 )
             }
         }

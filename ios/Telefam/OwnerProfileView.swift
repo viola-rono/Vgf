@@ -11,6 +11,7 @@ struct OwnerProfileView: View {
     let onOpenFollowers: () -> Void
     let onOpenFollowing: () -> Void
     let onAvatarUpdated: (UIImage) -> Void
+    var onOpenReelVideo: (String) -> Void = { _ in }
 
     @State private var displayName: String = ""
     @State private var username: String = ""
@@ -22,6 +23,7 @@ struct OwnerProfileView: View {
     @State private var backgroundImages: [String: UIImage] = [:]
     @State private var avatarImage: UIImage?
     @State private var selectedTab: OwnerContentTab = .posts
+    @State private var videoTiles: [ProfileVideoTileIOS] = []
 
     @State private var isRefreshing: Bool = false
     @State private var isMutatingMedia: Bool = false
@@ -456,47 +458,20 @@ struct OwnerProfileView: View {
     }
 
     private var comingSoonGridSection: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 8),
-            GridItem(.flexible(), spacing: 8),
-            GridItem(.flexible(), spacing: 8)
-        ]
-        return LazyVGrid(columns: columns, spacing: 8) {
-            ForEach(0..<6, id: \.self) { _ in
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.125, green: 0.125, blue: 0.155),
-                                    Color(red: 0.065, green: 0.065, blue: 0.085)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                        )
-
-                    VStack(spacing: 6) {
-                        Image(systemName: "play.rectangle.fill")
-                            .font(.system(size: 24, weight: .medium))
-                            .foregroundColor(.white.opacity(0.92))
-                        Text("Coming Soon")
-                            .font(.inter(11.5, weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        Capsule()
-                            .fill(Color.telefamRed)
-                            .frame(width: 58, height: 2.5)
-                    }
-                    .padding(.horizontal, 4)
-                }
-                .aspectRatio(0.84, contentMode: .fit)
-                .accessibilityLabel("Coming soon")
+        Group {
+            if selectedTab == .posts || selectedTab == .saved {
+                ProfileVideosGridIOS(items: videoTiles, onTap: onOpenReelVideo)
+            } else {
+                Text("Coming soon")
+                    .font(.inter(14, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 160)
             }
+        }
+        .task(id: selectedTab) {
+            guard selectedTab == .posts || selectedTab == .saved else { return }
+            let store = ReelsStoreIOS(authClient: authClient)
+            videoTiles = await store.fetchUserVideos(userId: ownerUserId, saved: selectedTab == .saved)
         }
     }
 

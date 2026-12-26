@@ -148,6 +148,38 @@ class TelefamApiClient(
             .create(com.telefam.forrum.data.posts.TelefamPostApi::class.java)
     }
 
+    val reelsApi: com.telefam.forrum.data.reels.TelefamReelsApi by lazy {
+        Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(buildBaseClient(includeAuthenticator = true))
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(com.telefam.forrum.data.reels.TelefamReelsApi::class.java)
+    }
+
+    val commentsApi: com.telefam.forrum.data.comments.TelefamCommentsApi by lazy {
+        val commentsClient = buildBaseClient(includeAuthenticator = true)
+            .newBuilder()
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(commentsClient)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+            .create(com.telefam.forrum.data.comments.TelefamCommentsApi::class.java)
+    }
+
+    fun currentAccessToken(): String? = sessionStore.currentSession()?.accessToken
+
+    fun createWebSocketClient(): OkHttpClient =
+        buildBaseClient(includeAuthenticator = false)
+            .newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(25, TimeUnit.SECONDS)
+            .build()
+
     private fun buildBaseClient(includeAuthenticator: Boolean): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

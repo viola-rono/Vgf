@@ -48,6 +48,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -111,6 +112,8 @@ fun OwnerProfileScreen(
     onApplyBackgroundCrop: (Float, Float, Float) -> Unit,
     onDeleteBackground: (CachedBackgroundPhoto) -> Unit,
     onMoveBackground: (Int, Int) -> Unit,
+    reelsApi: com.telefam.forrum.data.reels.TelefamReelsApi? = null,
+    onOpenReelVideo: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -604,25 +607,37 @@ fun OwnerProfileScreen(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                // 3-Column Dark Coming Soon Grid matching screenshot
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    repeat(2) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            repeat(3) {
-                                ComingSoonTile(modifier = Modifier.weight(1f))
-                            }
+                // Real video thumbnails & verified view counts for POSTS / SAVED tabs
+                val ownerId = uiState.session?.userId.orEmpty()
+                val isSavedTab = uiState.ownerContentTab == OwnerContentTab.SAVED
+                val showVideoGrid = uiState.ownerContentTab == OwnerContentTab.POSTS || isSavedTab
+                var profileVideos by remember(ownerId, isSavedTab) {
+                    mutableStateOf<List<com.telefam.forrum.data.reels.ProfileVideoTileDto>>(emptyList())
+                }
+                LaunchedEffect(ownerId, isSavedTab, reelsApi) {
+                    if (ownerId.isNotBlank() && showVideoGrid && reelsApi != null) {
+                        runCatching {
+                            val resp = reelsApi.getUserVideos(ownerId, saved = isSavedTab)
+                            if (resp.isSuccessful) profileVideos = resp.body()?.items.orEmpty()
                         }
                     }
+                }
+                if (showVideoGrid) {
+                    com.telefam.forrum.ui.components.ProfileVideosGrid(
+                        items = profileVideos,
+                        onVideoClick = onOpenReelVideo,
+                        emptyLabel = if (isSavedTab) "No saved videos yet" else "No videos yet",
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                } else {
+                    com.telefam.forrum.ui.components.ProfileVideosGrid(
+                        items = emptyList(),
+                        onVideoClick = {},
+                        emptyLabel = "Coming soon",
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(24.dp))

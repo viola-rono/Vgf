@@ -52,6 +52,11 @@ import com.telefam.forrum.backend.posts.PostDatabase
 import com.telefam.forrum.backend.posts.PostProcessingWorker
 import com.telefam.forrum.backend.posts.PostStorageService
 import com.telefam.forrum.backend.posts.installPostRoutes
+import com.telefam.forrum.backend.reels.ReelsDatabase
+import com.telefam.forrum.backend.reels.ReelsWebSocketHub
+import com.telefam.forrum.backend.reels.installReelsRoutes
+import com.telefam.forrum.backend.comments.CommentsDatabase
+import com.telefam.forrum.backend.comments.installCommentsRoutes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -1876,6 +1881,31 @@ fun Application.configureTelefamAuthServer(
             authDb = database,
             postDb = postDb,
             storage = postStorage,
+            jwtService = jwtService,
+            crypto = crypto,
+            publicBaseUrl = config.publicBaseUrl,
+            avatarUrlSigner = avatarUrlSigner
+        )
+
+        val reelsDb = ReelsDatabase(database)
+        val reelsWsHub = ReelsWebSocketHub()
+        installReelsRoutes(
+            authDb = database,
+            reelsDb = reelsDb,
+            storage = postStorage,
+            wsHub = reelsWsHub,
+            jwtService = jwtService,
+            crypto = crypto,
+            publicBaseUrl = config.publicBaseUrl,
+            avatarUrlSigner = avatarUrlSigner
+        )
+
+        val commentsDb = CommentsDatabase(database)
+        installCommentsRoutes(
+            authDb = database,
+            commentsDb = commentsDb,
+            storage = postStorage,
+            wsHub = reelsWsHub,
             jwtService = jwtService,
             crypto = crypto,
             publicBaseUrl = config.publicBaseUrl,
