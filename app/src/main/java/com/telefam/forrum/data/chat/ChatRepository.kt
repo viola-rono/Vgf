@@ -7,10 +7,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -79,6 +82,13 @@ class ChatRepository(
     private val _pendingRequestCount = MutableStateFlow(0)
     val pendingRequestCount: StateFlow<Int> = _pendingRequestCount.asStateFlow()
 
+    /** Emits (conversationId, clientMessageId) immediately on unsend to play disintegration animation. */
+    private val _disintegratingMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    val disintegratingMessageIds: StateFlow<Set<String>> = _disintegratingMessageIds.asStateFlow()
+
+    private val _unsentSignal = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 32)
+    val unsentSignal: SharedFlow<Pair<String, String>> = _unsentSignal.asSharedFlow()
+
     @Volatile
     private var keysRegisteredForUserId: String? = null
 
@@ -102,7 +112,10 @@ class ChatRepository(
                             isViewOnce = event.isViewOnce,
                             viewOnceConsumed = false,
                             expiresAtEpochMs = null,
-                            serverTsEpochMs = event.serverTsEpochMs
+                            serverTsEpochMs = event.serverTsEpochMs,
+                            forwardedFromUserId = event.forwardedFromUserId,
+                            forwardedFromName = event.forwardedFromName,
+                            forwardedFromAvatarUrl = event.forwardedFromAvatarUrl
                         )
                         if (stored != null && !stored.isOutgoing && !event.conversationId.startsWith("local_")) {
                             runCatching {
@@ -144,6 +157,59 @@ class ChatRepository(
                         if (event.recipientId != ownerId && event.deliveredUpToEpochMs > 0L) {
                             db.conversationDao().updatePeerDeliveredTs(ownerId, event.conversationId, event.deliveredUpToEpochMs)
                         }
+                    }
+                    is ChatRealtimeEvent.MessageReaction -> {
+                        db.messageDao().updateReactions(
+                            event.clientMessageId,
+                            MessageActionPolicy.serializeReactions(event.reactions)
+                        )
+                    }
+                    is ChatRealtimeEvent.MessageEdited -> {
+                        if (!event.ciphertextB64.isNullOrBlank() && event.messageType != null && event.senderId != ownerId) {
+                            val localDeviceId = sessionStore.getOrCreateDeviceId()
+                            val decoded = signal.decryptEnvelope(
+                                ownerId, localDeviceId, event.senderId, event.senderDeviceId, event.messageType, event.ciphertextB64
+                            ).getOrNull()?.decodeToString()?.let { raw ->
+                                runCatching { JSONObject(raw).optString("text", "") }.getOrNull()
+                            }
+                            if (!decoded.isNullOrBlank()) {
+                                db.messageDao().updateEditedText(event.clientMessageId, decoded, event.editedAtEpochMs)
+                            } else {
+                                db.messageDao().updateEditedTimestamp(event.clientMessageId, event.editedAtEpochMs)
+                            }
+                        } else {
+                            db.messageDao().updateEditedTimestamp(event.clientMessageId, event.editedAtEpochMs)
+                        }
+                    }
+                    is ChatRealtimeEvent.MessagePinnedUpdate -> {
+                        db.conversationDao().updatePinnedMessages(
+                            ownerId,
+                            event.conversationId,
+                            MessageActionPolicy.serializePins(event.activePins)
+                        )
+                    }
+                    is ChatRealtimeEvent.MessageDeletedForMe -> {
+                        db.messageDao().deleteMessage(ownerId, event.clientMessageId)
+                    }
+                    is ChatRealtimeEvent.MessageUnsent -> {
+                        // Update pinned messages list immediately.
+                        db.conversationDao().updatePinnedMessages(
+                            ownerId,
+                            event.conversationId,
+                            MessageActionPolicy.serializePins(event.activePins)
+                        )
+                        // Decrement recipient unread count immediately & exclusively for recipient.
+                        if (event.senderId != ownerId) {
+                            db.conversationDao().getById(ownerId, event.conversationId)?.let { conv ->
+                                val nextUnread = MessageActionPolicy.decrementUnreadSafely(
+                                    currentUnread = conv.unreadCount,
+                                    delta = event.unreadCountDelta,
+                                    authoritativeCount = event.recipientUnreadCount
+                                )
+                                db.conversationDao().setUnreadCount(ownerId, event.conversationId, nextUnread)
+                            }
+                        }
+                        triggerDisintegrateAndDelete(ownerId, event.conversationId, event.clientMessageId)
                     }
                     ChatRealtimeEvent.Connected -> {
                         flushOutboxBlocking(ownerId)
@@ -315,7 +381,19 @@ class ChatRepository(
             canSaveMedia = effectivePrivacy.canSaveMedia,
             canCopyMessage = effectivePrivacy.canCopyMessage,
             showOnline = effectivePrivacy.showOnline,
-            showLastSeen = effectivePrivacy.showLastSeen
+            showLastSeen = effectivePrivacy.showLastSeen,
+            canForward = effectivePrivacy.canForward,
+            pinnedMessagesJson = MessageActionPolicy.serializePins(
+                pinnedMessages.map {
+                    PinnedMessageSummary(
+                        conversationId = it.conversationId,
+                        clientMessageId = it.clientMessageId,
+                        contentKind = it.contentKind,
+                        pinnedByUserId = it.pinnedByUserId,
+                        pinnedAtEpochMs = it.pinnedAtEpochMs
+                    )
+                }
+            )
         )
     }
 
@@ -329,7 +407,8 @@ class ChatRepository(
         whoCanCopyMessage = ChatPrivacyToggle.fromWire(whoCanCopyMessage),
         onlineIndicators = ChatPrivacyToggle.fromWire(onlineIndicators),
         lastSeen = ChatPrivacyToggle.fromWire(lastSeen),
-        whoCanMessage = WhoCanMessageOption.fromWire(whoCanMessage)
+        whoCanMessage = WhoCanMessageOption.fromWire(whoCanMessage),
+        whoCanForward = ChatPrivacyToggle.fromWire(whoCanForward)
     )
 
     private fun ChatPrivacySettings.toWireDto() = ChatPrivacyWireDto(
@@ -342,7 +421,8 @@ class ChatRepository(
         whoCanCopyMessage = whoCanCopyMessage.wireValue,
         onlineIndicators = onlineIndicators.wireValue,
         lastSeen = lastSeen.wireValue,
-        whoCanMessage = whoCanMessage.wireValue
+        whoCanMessage = whoCanMessage.wireValue,
+        whoCanForward = whoCanForward.wireValue
     )
 
     suspend fun openOrCreateConversation(
@@ -414,7 +494,14 @@ class ChatRepository(
                     isViewOnce = env.isViewOnce,
                     viewOnceConsumed = env.viewOnceConsumed,
                     expiresAtEpochMs = env.expiresAtEpochMs,
-                    serverTsEpochMs = env.serverTsEpochMs
+                    serverTsEpochMs = env.serverTsEpochMs,
+                    editedAtEpochMs = env.editedAtEpochMs,
+                    forwardedFromUserId = env.forwardedFrom?.userId,
+                    forwardedFromName = env.forwardedFrom?.let { f -> f.displayName.ifBlank { "@${f.username}" } },
+                    forwardedFromAvatarUrl = env.forwardedFrom?.avatarUrl,
+                    reactionsJson = MessageActionPolicy.serializeReactions(
+                        env.reactions.map { MessageReactionItem(it.userId, it.emoji) }
+                    )
                 )
             }
             body.hasMore
@@ -900,9 +987,22 @@ class ChatRepository(
         isViewOnce: Boolean,
         viewOnceConsumed: Boolean,
         expiresAtEpochMs: Long?,
-        serverTsEpochMs: Long
+        serverTsEpochMs: Long,
+        editedAtEpochMs: Long? = null,
+        forwardedFromUserId: String? = null,
+        forwardedFromName: String? = null,
+        forwardedFromAvatarUrl: String? = null,
+        reactionsJson: String = "[]"
     ): ChatMessageEntity? {
-        db.messageDao().getByClientId(clientMessageId)?.let { return it }
+        db.messageDao().getByClientId(clientMessageId)?.let { existing ->
+            if (reactionsJson != existing.reactionsJson && reactionsJson != "[]") {
+                db.messageDao().updateReactions(clientMessageId, reactionsJson)
+            }
+            if (editedAtEpochMs != null && editedAtEpochMs != existing.editedAtEpochMs) {
+                db.messageDao().updateEditedTimestamp(clientMessageId, editedAtEpochMs)
+            }
+            return existing
+        }
         if (viewOnceConsumed) {
             db.messageDao().upsert(
                 ChatMessageEntity(
@@ -975,7 +1075,12 @@ class ChatRepository(
             viewOnceConsumed = false,
             deliveryState = MessageDeliveryState.SENT.wireValue,
             expiresAtEpochMs = expiresAtEpochMs,
-            timestampEpochMs = serverTsEpochMs
+            timestampEpochMs = serverTsEpochMs,
+            editedAtEpochMs = editedAtEpochMs,
+            forwardedFromUserId = forwardedFromUserId,
+            forwardedFromName = forwardedFromName,
+            forwardedFromAvatarUrl = forwardedFromAvatarUrl,
+            reactionsJson = reactionsJson
         )
         db.messageDao().upsert(msg)
 
@@ -1001,5 +1106,272 @@ class ChatRepository(
             )
         }
         return msg
+    }
+
+    // ---- Message Actions: Reactions, Edits, Pins (Max 3), Delete-for-Me, Unsend, Forward ----
+
+    sealed interface PinActionOutcome {
+        data class Pinned(val activePins: List<PinnedMessageSummary>) : PinActionOutcome
+        data class LimitReached(val activePins: List<PinnedMessageSummary>) : PinActionOutcome
+        data class Failed(val message: String) : PinActionOutcome
+    }
+
+    private fun triggerDisintegrateAndDelete(ownerId: String, conversationId: String, clientMessageId: String) {
+        if (!_disintegratingMessageIds.value.contains(clientMessageId)) {
+            _disintegratingMessageIds.value = _disintegratingMessageIds.value + clientMessageId
+            _unsentSignal.tryEmit(conversationId to clientMessageId)
+            scope.launch {
+                // Allow 680 ms Telegram-style disintegration animation to complete before removing row.
+                delay(680L)
+                db.messageDao().deleteMessage(ownerId, clientMessageId)
+                _disintegratingMessageIds.value = _disintegratingMessageIds.value - clientMessageId
+            }
+        }
+    }
+
+    suspend fun toggleReaction(
+        ownerUserId: String,
+        conversationId: String,
+        clientMessageId: String,
+        emoji: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val msg = db.messageDao().getByClientId(clientMessageId) ?: return@withContext Result.failure(IllegalStateException("Message not found"))
+        val prev = msg.reactions
+        val already = prev.any { it.userId == ownerUserId && it.emoji == emoji }
+        val optimistic = if (already) prev.filterNot { it.userId == ownerUserId && it.emoji == emoji }
+        else prev + MessageReactionItem(ownerUserId, emoji)
+        db.messageDao().updateReactions(clientMessageId, MessageActionPolicy.serializeReactions(optimistic))
+        if (conversationId.startsWith("local_") || clientMessageId.startsWith("local_")) {
+            return@withContext Result.success(Unit)
+        }
+        runCatching {
+            val resp = chatApi.toggleReaction(conversationId, clientMessageId, ToggleReactionWireRequest(emoji))
+            if (!resp.isSuccessful) {
+                db.messageDao().updateReactions(clientMessageId, MessageActionPolicy.serializeReactions(prev))
+                error("Reaction failed")
+            }
+            val serverReactions = resp.body()?.reactions.orEmpty().map { MessageReactionItem(it.userId, it.emoji) }
+            db.messageDao().updateReactions(clientMessageId, MessageActionPolicy.serializeReactions(serverReactions))
+        }.onFailure {
+            db.messageDao().updateReactions(clientMessageId, MessageActionPolicy.serializeReactions(prev))
+        }
+    }
+
+    suspend fun editMessage(
+        ownerUserId: String,
+        conversation: ChatConversationEntity,
+        msg: ChatMessageEntity,
+        newText: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty() || !msg.isOutgoing) return@withContext Result.failure(IllegalArgumentException("Cannot edit"))
+        val prevText = msg.bodyText
+        val prevEditedAt = msg.editedAtEpochMs
+        val nowMs = System.currentTimeMillis()
+        db.messageDao().updateEditedText(msg.clientMessageId, trimmed, nowMs)
+        if (conversation.conversationId.startsWith("local_") || msg.clientMessageId.startsWith("local_")) {
+            return@withContext Result.success(Unit)
+        }
+        runCatching {
+            val prekeysResp = chatApi.fetchPreKeyBundles(conversation.peerUserId)
+            val bundles = prekeysResp.body()?.devices.orEmpty()
+            val payloadBytes = JSONObject()
+                .put("kind", msg.contentKind)
+                .put("text", trimmed)
+                .toString()
+                .encodeToByteArray()
+            val localDeviceId = sessionStore.getOrCreateDeviceId()
+            val envelopes = bundles.mapNotNull { bundle ->
+                runCatching {
+                    val (msgType, ctB64) = signal.encryptForBundle(ownerUserId, localDeviceId, bundle, payloadBytes)
+                    EditMessageEnvelopeWireDto(
+                        recipientDeviceId = bundle.deviceId,
+                        messageType = msgType,
+                        ciphertextB64 = ctB64
+                    )
+                }.getOrNull()
+            }
+            if (envelopes.isEmpty()) error("No recipient keys")
+            val resp = chatApi.editMessage(conversation.conversationId, msg.clientMessageId, EditMessageWireRequest(envelopes))
+            if (!resp.isSuccessful) error("Edit failed")
+            val editedAt = resp.body()?.editedAtEpochMs ?: nowMs
+            db.messageDao().updateEditedText(msg.clientMessageId, trimmed, editedAt)
+        }.onFailure {
+            if (prevEditedAt != null) {
+                db.messageDao().updateEditedText(msg.clientMessageId, prevText, prevEditedAt)
+            } else {
+                db.messageDao().upsert(msg)
+            }
+        }
+    }
+
+    suspend fun pinMessage(
+        ownerUserId: String,
+        conversationId: String,
+        clientMessageId: String
+    ): PinActionOutcome = withContext(Dispatchers.IO) {
+        if (conversationId.startsWith("local_")) return@withContext PinActionOutcome.Failed("Unavailable offline")
+        runCatching {
+            val resp = chatApi.pinMessage(conversationId, clientMessageId)
+            if (resp.code() == 409) {
+                val errBody = resp.errorBody()?.string().orEmpty()
+                val pins = runCatching {
+                    val arr = JSONObject(errBody).optJSONArray("activePins")
+                    buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                add(
+                                    PinnedMessageSummary(
+                                        conversationId = o.optString("conversationId", conversationId),
+                                        clientMessageId = o.optString("clientMessageId"),
+                                        contentKind = o.optString("contentKind", "text"),
+                                        pinnedByUserId = o.optString("pinnedByUserId").takeIf { it.isNotBlank() && it != "null" },
+                                        pinnedAtEpochMs = o.optLong("pinnedAtEpochMs", 0L)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }.getOrDefault(emptyList())
+                return@runCatching PinActionOutcome.LimitReached(pins)
+            }
+            if (!resp.isSuccessful) return@runCatching PinActionOutcome.Failed("Pin failed")
+            val activePins = resp.body()?.items.orEmpty().map {
+                PinnedMessageSummary(it.conversationId, it.clientMessageId, it.contentKind, it.pinnedByUserId, it.pinnedAtEpochMs)
+            }
+            db.conversationDao().updatePinnedMessages(ownerUserId, conversationId, MessageActionPolicy.serializePins(activePins))
+            PinActionOutcome.Pinned(activePins)
+        }.getOrElse { PinActionOutcome.Failed("Pin failed") }
+    }
+
+    suspend fun unpinMessage(
+        ownerUserId: String,
+        conversationId: String,
+        clientMessageId: String
+    ): Result<List<PinnedMessageSummary>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resp = chatApi.unpinMessage(conversationId, clientMessageId)
+            if (!resp.isSuccessful) error("Unpin failed")
+            val activePins = resp.body()?.items.orEmpty().map {
+                PinnedMessageSummary(it.conversationId, it.clientMessageId, it.contentKind, it.pinnedByUserId, it.pinnedAtEpochMs)
+            }
+            db.conversationDao().updatePinnedMessages(ownerUserId, conversationId, MessageActionPolicy.serializePins(activePins))
+            activePins
+        }
+    }
+
+    suspend fun deleteMessageForMe(
+        ownerUserId: String,
+        conversationId: String,
+        clientMessageId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        db.messageDao().deleteMessage(ownerUserId, clientMessageId)
+        if (!conversationId.startsWith("local_") && !clientMessageId.startsWith("local_")) {
+            runCatching { chatApi.deleteMessageForMe(conversationId, clientMessageId) }
+        }
+        Result.success(Unit)
+    }
+
+    suspend fun unsendMessageForEveryone(
+        ownerUserId: String,
+        conversationId: String,
+        clientMessageId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (conversationId.startsWith("local_") || clientMessageId.startsWith("local_")) {
+            triggerDisintegrateAndDelete(ownerId = ownerUserId, conversationId = conversationId, clientMessageId = clientMessageId)
+            return@withContext Result.success(Unit)
+        }
+        runCatching {
+            val resp = chatApi.unsendMessageForEveryone(conversationId, clientMessageId)
+            if (!resp.isSuccessful) error("Unsend failed")
+            triggerDisintegrateAndDelete(ownerId = ownerUserId, conversationId = conversationId, clientMessageId = clientMessageId)
+        }
+    }
+
+    suspend fun forwardMessageToConversations(
+        ownerUserId: String,
+        sourceMessage: ChatMessageEntity,
+        targets: List<ChatConversationEntity>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (targets.isEmpty() || sourceMessage.isViewOnce) return@withContext Result.failure(IllegalArgumentException("Cannot forward"))
+        runCatching {
+            val payloadJson = JSONObject()
+                .put("kind", sourceMessage.contentKind)
+                .put("text", sourceMessage.bodyText)
+                .put("mediaUrl", sourceMessage.mediaUrl ?: JSONObject.NULL)
+                .put("durationMs", sourceMessage.durationMs)
+                .toString()
+                .encodeToByteArray()
+
+            val localDeviceId = sessionStore.getOrCreateDeviceId()
+            val batches = mutableListOf<ForwardRecipientBatchWireDto>()
+            val localCopies = mutableListOf<ChatMessageEntity>()
+            val nowMs = System.currentTimeMillis()
+            for (target in targets.take(10)) {
+                val bundles = chatApi.fetchPreKeyBundles(target.peerUserId).body()?.devices.orEmpty()
+                val newMsgId = UUID.randomUUID().toString()
+                val envs = bundles.mapNotNull { bundle ->
+                    runCatching {
+                        val (msgType, ctB64) = signal.encryptForBundle(ownerUserId, localDeviceId, bundle, payloadJson)
+                        OutgoingEnvelopeWireDto(
+                            clientMessageId = newMsgId,
+                            recipientDeviceId = bundle.deviceId,
+                            messageType = msgType,
+                            contentKind = sourceMessage.contentKind,
+                            ciphertextB64 = ctB64,
+                            replyToId = null,
+                            isViewOnce = false
+                        )
+                    }.getOrNull()
+                }
+                if (envs.isNotEmpty()) {
+                    batches.add(ForwardRecipientBatchWireDto(target.peerUserId, envs))
+                    localCopies.add(
+                        ChatMessageEntity(
+                            clientMessageId = newMsgId,
+                            serverMessageId = null,
+                            conversationId = target.conversationId,
+                            ownerUserId = ownerUserId,
+                            senderId = ownerUserId,
+                            isOutgoing = true,
+                            contentKind = sourceMessage.contentKind,
+                            bodyText = sourceMessage.bodyText,
+                            mediaUrl = sourceMessage.mediaUrl,
+                            localMediaPath = sourceMessage.localMediaPath,
+                            durationMs = sourceMessage.durationMs,
+                            replyToId = null,
+                            replyPreview = null,
+                            isViewOnce = false,
+                            viewOnceConsumed = false,
+                            deliveryState = MessageDeliveryState.SENT.wireValue,
+                            expiresAtEpochMs = null,
+                            timestampEpochMs = nowMs
+                        )
+                    )
+                }
+            }
+            if (batches.isEmpty()) error("No reachable devices")
+            val resp = chatApi.forwardMessages(
+                ForwardMessagesWireRequest(
+                    sourceConversationId = sourceMessage.conversationId,
+                    sourceClientMessageId = sourceMessage.clientMessageId,
+                    recipients = batches
+                )
+            )
+            if (resp.code() == 403) error("Forwarding restricted by privacy settings")
+            if (!resp.isSuccessful) error("Forward failed")
+            val fwd = resp.body()?.forwardedFrom
+            db.messageDao().upsertAll(
+                localCopies.map {
+                    it.copy(
+                        forwardedFromUserId = fwd?.userId ?: sourceMessage.forwardedFromUserId ?: sourceMessage.senderId,
+                        forwardedFromName = fwd?.displayName?.ifBlank { "@${fwd.username}" } ?: sourceMessage.forwardedFromName,
+                        forwardedFromAvatarUrl = fwd?.avatarUrl ?: sourceMessage.forwardedFromAvatarUrl
+                    )
+                }
+            )
+            resp.body()?.forwardedCount ?: batches.size
+        }
     }
 }

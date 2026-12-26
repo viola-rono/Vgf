@@ -203,6 +203,14 @@ fun ChatPrivacyScreen(
                     testTag = "privacy_toggle_copy",
                     onToggle = { onUpdate(settings.copy(whoCanCopyMessage = ChatPrivacyToggle.fromBoolean(it))) }
                 )
+                PrivacyToggleRow(
+                    icon = LucideIcons.Forward,
+                    title = "Forward messages",
+                    toggle = settings.whoCanForward,
+                    enabled = !isSaving,
+                    testTag = "privacy_toggle_forward",
+                    onToggle = { onUpdate(settings.copy(whoCanForward = ChatPrivacyToggle.fromBoolean(it))) }
+                )
             }
         }
     }

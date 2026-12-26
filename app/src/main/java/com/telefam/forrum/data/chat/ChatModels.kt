@@ -70,7 +70,8 @@ data class ChatPrivacySettings(
     val whoCanCopyMessage: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
     val onlineIndicators: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
     val lastSeen: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE,
-    val whoCanMessage: WhoCanMessageOption = WhoCanMessageOption.ANYONE
+    val whoCanMessage: WhoCanMessageOption = WhoCanMessageOption.ANYONE,
+    val whoCanForward: ChatPrivacyToggle = ChatPrivacyToggle.ANYONE
 )
 
 enum class MessageTickState {
@@ -103,6 +104,143 @@ object ChatPrivacyUiHelpers {
             showDeliveryStatus && peerLastDeliveredAtEpochMs > 0L && timestampEpochMs <= peerLastDeliveredAtEpochMs -> MessageTickState.DELIVERED
             else -> MessageTickState.SENT
         }
+    }
+}
+
+data class MessageReactionItem(
+    val userId: String,
+    val emoji: String
+)
+
+data class PinnedMessageSummary(
+    val conversationId: String,
+    val clientMessageId: String,
+    val contentKind: String = "text",
+    val pinnedByUserId: String? = null,
+    val pinnedAtEpochMs: Long = 0L
+)
+
+data class ForwardedFromInfo(
+    val userId: String,
+    val displayName: String,
+    val username: String = "",
+    val avatarUrl: String? = null
+)
+
+data class MessageContextActions(
+    val showReply: Boolean,
+    val showCopy: Boolean,
+    val showForward: Boolean,
+    val showPin: Boolean,
+    val isPinned: Boolean,
+    val showEdit: Boolean,
+    val showDeleteForMe: Boolean,
+    val showDeleteForEveryone: Boolean
+)
+
+object MessageActionPolicy {
+    const val MAX_PINS = 3
+    val QUICK_EMOJIS = listOf("❤️", "👍", "👎", "🔥", "🥰", "👏", "😀")
+    val EXTENDED_EMOJIS = listOf(
+        "😂", "😮", "😢", "🙏", "🎉", "💯", "😍", "🤔",
+        "🤝", "✨", "😎", "🥳", "🤯", "😇", "👀", "🫡",
+        "💪", "🙌", "🤩", "😘", "😤", "💔", "⭐", "🚀"
+    )
+
+    fun resolveActions(
+        msg: ChatMessageEntity,
+        canCopyMessage: Boolean,
+        canForwardMessage: Boolean,
+        isPinned: Boolean
+    ): MessageContextActions {
+        val isText = msg.contentKind.equals(MessageContentKind.TEXT.wireValue, ignoreCase = true)
+        val hasText = msg.bodyText.isNotBlank()
+        val isViewOnce = msg.isViewOnce
+        val isSynced = !msg.clientMessageId.startsWith("local_")
+        val isNotUnsent = msg.unsentAtEpochMs == null
+
+        return MessageContextActions(
+            showReply = isNotUnsent,
+            showCopy = isNotUnsent && !isViewOnce && isText && hasText && canCopyMessage,
+            showForward = isNotUnsent && !isViewOnce && canForwardMessage,
+            showPin = isNotUnsent && !isViewOnce && isSynced,
+            isPinned = isPinned,
+            // Unlimited edit time for own text messages.
+            showEdit = isNotUnsent && msg.isOutgoing && isText && !isViewOnce,
+            showDeleteForMe = true,
+            // Unlimited unsend time for own messages.
+            showDeleteForEveryone = isNotUnsent && msg.isOutgoing
+        )
+    }
+
+    fun decrementUnreadSafely(currentUnread: Int, delta: Int, authoritativeCount: Int?): Int {
+        if (authoritativeCount != null && authoritativeCount >= 0) return authoritativeCount
+        return (currentUnread + delta).coerceAtLeast(0)
+    }
+
+    fun serializeReactions(list: List<MessageReactionItem>): String {
+        if (list.isEmpty()) return "[]"
+        val arr = org.json.JSONArray()
+        list.forEach {
+            arr.put(org.json.JSONObject().put("u", it.userId).put("e", it.emoji))
+        }
+        return arr.toString()
+    }
+
+    fun parseReactions(raw: String?): List<MessageReactionItem> {
+        if (raw.isNullOrBlank() || raw == "[]") return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val u = o.optString("u")
+                    val e = o.optString("e")
+                    if (u.isNotBlank() && e.isNotBlank()) add(MessageReactionItem(u, e))
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun serializePins(list: List<PinnedMessageSummary>): String {
+        if (list.isEmpty()) return "[]"
+        val arr = org.json.JSONArray()
+        list.take(MAX_PINS).forEach {
+            arr.put(
+                org.json.JSONObject()
+                    .put("c", it.conversationId)
+                    .put("m", it.clientMessageId)
+                    .put("k", it.contentKind)
+                    .put("p", it.pinnedByUserId ?: "")
+                    .put("t", it.pinnedAtEpochMs)
+            )
+        }
+        return arr.toString()
+    }
+
+    fun parsePins(raw: String?): List<PinnedMessageSummary> {
+        if (raw.isNullOrBlank() || raw == "[]") return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val c = o.optString("c")
+                    val m = o.optString("m")
+                    if (m.isNotBlank()) {
+                        add(
+                            PinnedMessageSummary(
+                                conversationId = c,
+                                clientMessageId = m,
+                                contentKind = o.optString("k", "text"),
+                                pinnedByUserId = o.optString("p").takeIf { it.isNotBlank() },
+                                pinnedAtEpochMs = o.optLong("t", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 }
 
@@ -140,7 +278,9 @@ data class ChatConversationEntity(
     val canSaveMedia: Boolean = true,
     val canCopyMessage: Boolean = true,
     val showOnline: Boolean = true,
-    val showLastSeen: Boolean = true
+    val showLastSeen: Boolean = true,
+    val canForward: Boolean = true,
+    val pinnedMessagesJson: String = "[]"
 ) {
     val effectiveDisplayName: String
         get() = peerNickname?.takeIf { it.isNotBlank() } ?: peerDisplayName.ifBlank { "@$peerUsername" }
@@ -150,6 +290,9 @@ data class ChatConversationEntity(
 
     val isIncomingPendingRequest: Boolean
         get() = requestStatus.equals("PENDING", ignoreCase = true) && requestedById != ownerUserId
+
+    val pinnedMessages: List<PinnedMessageSummary>
+        get() = MessageActionPolicy.parsePins(pinnedMessagesJson)
 }
 
 @Entity(tableName = "chat_messages")
@@ -171,8 +314,26 @@ data class ChatMessageEntity(
     val viewOnceConsumed: Boolean,
     val deliveryState: String,
     val expiresAtEpochMs: Long?,
-    val timestampEpochMs: Long
-)
+    val timestampEpochMs: Long,
+    val editedAtEpochMs: Long? = null,
+    val unsentAtEpochMs: Long? = null,
+    val forwardedFromUserId: String? = null,
+    val forwardedFromName: String? = null,
+    val forwardedFromAvatarUrl: String? = null,
+    val reactionsJson: String = "[]"
+) {
+    val reactions: List<MessageReactionItem>
+        get() = MessageActionPolicy.parseReactions(reactionsJson)
+
+    val forwardedFrom: ForwardedFromInfo?
+        get() = forwardedFromUserId?.takeIf { it.isNotBlank() }?.let {
+            ForwardedFromInfo(
+                userId = it,
+                displayName = forwardedFromName.orEmpty(),
+                avatarUrl = forwardedFromAvatarUrl
+            )
+        }
+}
 
 @Entity(tableName = "chat_outbox")
 data class ChatOutboxEntity(
@@ -227,7 +388,10 @@ sealed interface ChatRealtimeEvent {
         val ciphertextB64: String,
         val replyToId: String?,
         val isViewOnce: Boolean,
-        val serverTsEpochMs: Long
+        val serverTsEpochMs: Long,
+        val forwardedFromUserId: String? = null,
+        val forwardedFromName: String? = null,
+        val forwardedFromAvatarUrl: String? = null
     ) : ChatRealtimeEvent
 
     data class Typing(val senderId: String, val isTyping: Boolean) : ChatRealtimeEvent
@@ -237,6 +401,37 @@ sealed interface ChatRealtimeEvent {
     data class RequestAccepted(val conversationId: String, val peerUserId: String) : ChatRealtimeEvent
     data class ReadReceipt(val conversationId: String, val readerId: String, val readUpToEpochMs: Long) : ChatRealtimeEvent
     data class DeliveryReceipt(val conversationId: String, val recipientId: String, val deliveredUpToEpochMs: Long) : ChatRealtimeEvent
+    data class MessageReaction(
+        val conversationId: String,
+        val clientMessageId: String,
+        val reactions: List<MessageReactionItem>
+    ) : ChatRealtimeEvent
+    data class MessageEdited(
+        val conversationId: String,
+        val clientMessageId: String,
+        val senderId: String,
+        val senderDeviceId: String = "",
+        val messageType: Int?,
+        val ciphertextB64: String?,
+        val editedAtEpochMs: Long
+    ) : ChatRealtimeEvent
+    data class MessagePinnedUpdate(
+        val conversationId: String,
+        val activePins: List<PinnedMessageSummary>
+    ) : ChatRealtimeEvent
+    data class MessageDeletedForMe(
+        val conversationId: String,
+        val clientMessageId: String
+    ) : ChatRealtimeEvent
+    data class MessageUnsent(
+        val conversationId: String,
+        val clientMessageId: String,
+        val senderId: String,
+        val unsentAtEpochMs: Long,
+        val recipientUnreadCount: Int?,
+        val unreadCountDelta: Int,
+        val activePins: List<PinnedMessageSummary>
+    ) : ChatRealtimeEvent
     data object Connected : ChatRealtimeEvent
 }
 

@@ -79,7 +79,8 @@ class AppPreferences(private val context: Context) {
                 whoCanCopyMessage = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_copy_$userId")]),
                 onlineIndicators = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_online_$userId")]),
                 lastSeen = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_lastseen_$userId")]),
-                whoCanMessage = WhoCanMessageOption.fromWire(prefs[stringPreferencesKey("priv_msg_$userId")])
+                whoCanMessage = WhoCanMessageOption.fromWire(prefs[stringPreferencesKey("priv_msg_$userId")]),
+                whoCanForward = ChatPrivacyToggle.fromWire(prefs[stringPreferencesKey("priv_forward_$userId")])
             )
         }
 
@@ -95,6 +96,7 @@ class AppPreferences(private val context: Context) {
             prefs[stringPreferencesKey("priv_online_$userId")] = value.onlineIndicators.wireValue
             prefs[stringPreferencesKey("priv_lastseen_$userId")] = value.lastSeen.wireValue
             prefs[stringPreferencesKey("priv_msg_$userId")] = value.whoCanMessage.wireValue
+            prefs[stringPreferencesKey("priv_forward_$userId")] = value.whoCanForward.wireValue
         }
     }
 
@@ -115,6 +117,7 @@ class AppPreferences(private val context: Context) {
             prefs.remove(stringPreferencesKey("priv_online_$userId"))
             prefs.remove(stringPreferencesKey("priv_lastseen_$userId"))
             prefs.remove(stringPreferencesKey("priv_msg_$userId"))
+            prefs.remove(stringPreferencesKey("priv_forward_$userId"))
         }
     }
 

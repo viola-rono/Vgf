@@ -127,7 +127,10 @@ class ChatWebSocketClient(
                             ciphertextB64 = obj.getString("ciphertextB64"),
                             replyToId = obj.optString("replyToId").takeIf { it.isNotBlank() && it != "null" },
                             isViewOnce = obj.optBoolean("isViewOnce", false),
-                            serverTsEpochMs = obj.getLong("serverTsEpochMs")
+                            serverTsEpochMs = obj.getLong("serverTsEpochMs"),
+                            forwardedFromUserId = obj.optString("forwardedFromUserId").takeIf { it.isNotBlank() && it != "null" },
+                            forwardedFromName = obj.optString("forwardedFromName").takeIf { it.isNotBlank() && it != "null" },
+                            forwardedFromAvatarUrl = obj.optString("forwardedFromAvatarUrl").takeIf { it.isNotBlank() && it != "null" }
                         )
                     )
                 }
@@ -182,6 +185,87 @@ class ChatWebSocketClient(
                             conversationId = obj.getString("conversationId"),
                             recipientId = obj.optString("recipientId", ""),
                             deliveredUpToEpochMs = obj.optLong("deliveredUpToEpochMs", 0L)
+                        )
+                    )
+                }
+                "message_reaction" -> {
+                    val arr = obj.optJSONArray("reactions")
+                    val reactions = buildList {
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val r = arr.optJSONObject(i) ?: continue
+                                add(MessageReactionItem(r.optString("userId"), r.optString("emoji")))
+                            }
+                        }
+                    }
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageReaction(
+                            conversationId = obj.getString("conversationId"),
+                            clientMessageId = obj.getString("clientMessageId"),
+                            reactions = reactions
+                        )
+                    )
+                }
+                "message_edited" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageEdited(
+                            conversationId = obj.getString("conversationId"),
+                            clientMessageId = obj.getString("clientMessageId"),
+                            senderId = obj.optString("senderId", ""),
+                            senderDeviceId = obj.optString("senderDeviceId", ""),
+                            messageType = if (obj.has("messageType")) obj.optInt("messageType") else null,
+                            ciphertextB64 = obj.optString("ciphertextB64").takeIf { it.isNotBlank() && it != "null" },
+                            editedAtEpochMs = obj.optLong("editedAtEpochMs", System.currentTimeMillis())
+                        )
+                    )
+                }
+                "message_pinned", "message_unpinned" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessagePinnedUpdate(
+                            conversationId = obj.getString("conversationId"),
+                            activePins = parsePinArray(obj.optJSONArray("activePins"))
+                        )
+                    )
+                }
+                "message_deleted_for_me" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageDeletedForMe(
+                            conversationId = obj.getString("conversationId"),
+                            clientMessageId = obj.getString("clientMessageId")
+                        )
+                    )
+                }
+                "message_unsent" -> {
+                    _events.tryEmit(
+                        ChatRealtimeEvent.MessageUnsent(
+                            conversationId = obj.getString("conversationId"),
+                            clientMessageId = obj.getString("clientMessageId"),
+                            senderId = obj.optString("senderId", ""),
+                            unsentAtEpochMs = obj.optLong("unsentAtEpochMs", System.currentTimeMillis()),
+                            recipientUnreadCount = if (obj.has("recipientUnreadCount")) obj.optInt("recipientUnreadCount") else null,
+                            unreadCountDelta = obj.optInt("unreadCountDelta", 0),
+                            activePins = parsePinArray(obj.optJSONArray("activePins"))
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun parsePinArray(arr: org.json.JSONArray?): List<PinnedMessageSummary> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val p = arr.optJSONObject(i) ?: continue
+                val mid = p.optString("clientMessageId")
+                if (mid.isNotBlank()) {
+                    add(
+                        PinnedMessageSummary(
+                            conversationId = p.optString("conversationId"),
+                            clientMessageId = mid,
+                            contentKind = p.optString("contentKind", "text"),
+                            pinnedByUserId = p.optString("pinnedByUserId").takeIf { it.isNotBlank() && it != "null" },
+                            pinnedAtEpochMs = p.optLong("pinnedAtEpochMs", 0L)
                         )
                     )
                 }

@@ -642,6 +642,7 @@ struct ChatPrivacyView: View {
                 privacyToggleRow("Who can share chats", icon: "square.and.arrow.up", value: $draft.whoCanShareChats)
                 privacyToggleRow("Who can save media", icon: "square.and.arrow.down", value: $draft.whoCanSaveMedia)
                 privacyToggleRow("Who can copy message", icon: "doc.on.doc", value: $draft.whoCanCopyMessage)
+                privacyToggleRow("Forward messages", icon: "arrowshape.turn.up.right", value: $draft.whoCanForward)
             }
 
             if let errorText {

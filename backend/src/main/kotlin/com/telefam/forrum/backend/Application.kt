@@ -48,6 +48,10 @@ import com.telefam.forrum.backend.stories.StoryDatabase
 import com.telefam.forrum.backend.stories.StoryProcessingWorker
 import com.telefam.forrum.backend.stories.StoryStorageService
 import com.telefam.forrum.backend.stories.installStoryRoutes
+import com.telefam.forrum.backend.posts.PostDatabase
+import com.telefam.forrum.backend.posts.PostProcessingWorker
+import com.telefam.forrum.backend.posts.PostStorageService
+import com.telefam.forrum.backend.posts.installPostRoutes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -1854,6 +1858,24 @@ fun Application.configureTelefamAuthServer(
             authDb = database,
             storyDb = storyDb,
             storage = storyStorage,
+            jwtService = jwtService,
+            crypto = crypto,
+            publicBaseUrl = config.publicBaseUrl,
+            avatarUrlSigner = avatarUrlSigner
+        )
+
+        val postStorage = PostStorageService(config)
+        val postDb = PostDatabase(database)
+        val postWorker = PostProcessingWorker(
+            config = config,
+            postDb = postDb,
+            storage = postStorage
+        )
+        postWorker.start()
+        installPostRoutes(
+            authDb = database,
+            postDb = postDb,
+            storage = postStorage,
             jwtService = jwtService,
             crypto = crypto,
             publicBaseUrl = config.publicBaseUrl,

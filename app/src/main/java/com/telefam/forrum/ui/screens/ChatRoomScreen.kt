@@ -80,6 +80,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -90,14 +91,23 @@ import com.telefam.forrum.data.chat.ChatMessageEntity
 import com.telefam.forrum.data.chat.ChatPrivacyUiHelpers
 import com.telefam.forrum.data.chat.KlipdropItem
 import com.telefam.forrum.data.chat.KlipdropRepository
+import com.telefam.forrum.data.chat.MessageActionPolicy
 import com.telefam.forrum.data.chat.MessageContentKind
 import com.telefam.forrum.data.chat.MessageTickState
+import com.telefam.forrum.data.chat.PinnedMessageSummary
 import com.telefam.forrum.data.chat.SafetyNumberInfo
 import com.telefam.forrum.data.chat.VoiceAudioController
 import com.telefam.forrum.ui.components.ChatBackgroundLayer
 import com.telefam.forrum.ui.components.ChatMediaHistorySheet
 import com.telefam.forrum.ui.components.DisappearingMessagesDialog
+import com.telefam.forrum.ui.components.DisintegratingMessageContainer
+import com.telefam.forrum.ui.components.ForwardPickerSheet
 import com.telefam.forrum.ui.components.KlipdropPickerSheet
+import com.telefam.forrum.ui.components.MessageContextMenuOverlay
+import com.telefam.forrum.ui.components.MessageReactionsRow
+import com.telefam.forrum.ui.components.PinLimitReplaceDialog
+import com.telefam.forrum.ui.components.PinnedMessagesBanner
+import com.telefam.forrum.ui.components.PinnedMessagesSheet
 import com.telefam.forrum.ui.components.SafetyNumberDialog
 import com.telefam.forrum.ui.components.rememberAnimatedImageLoader
 import com.telefam.forrum.ui.icons.LucideIcons
@@ -117,7 +127,9 @@ import java.util.Locale
 @Composable
 fun ChatRoomScreen(
     conversation: ChatConversationEntity,
+    allConversations: List<ChatConversationEntity> = emptyList(),
     messages: List<ChatMessageEntity>,
+    disintegratingMessageIds: Set<String> = emptySet(),
     isPeerTyping: Boolean,
     chatTheme: ChatThemeId = ChatThemeId.CLASSIC,
     klipdrop: KlipdropRepository,
@@ -136,6 +148,15 @@ fun ChatRoomScreen(
     onFetchSafetyNumber: suspend () -> SafetyNumberInfo,
     onConsumeViewOnce: (ChatMessageEntity) -> Unit,
     onRetryMessage: (ChatMessageEntity) -> Unit = {},
+    onReactToMessage: (ChatMessageEntity, String) -> Unit = { _, _ -> },
+    onEditMessage: (ChatMessageEntity, String) -> Unit = { _, _ -> },
+    onPinMessage: (ChatMessageEntity, (List<PinnedMessageSummary>) -> Unit) -> Unit = { _, _ -> },
+    onUnpinMessage: (String, String) -> Unit = { _, _ -> },
+    onReplacePinnedMessage: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteForMe: (ChatMessageEntity) -> Unit = {},
+    onDeleteForEveryone: (ChatMessageEntity) -> Unit = {},
+    onForwardMessage: (ChatMessageEntity, List<ChatConversationEntity>) -> Unit = { _, _ -> },
+    onOpenForwardedProfile: (String, String, String?) -> Unit = { _, _, _ -> },
     onFeedback: (String) -> Unit = {},
     onComingSoon: () -> Unit
 ) {
@@ -171,12 +192,21 @@ fun ChatRoomScreen(
 
     var draftText by remember { mutableStateOf("") }
     var replyTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var editTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var activeContextMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var forwardSourceMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var showPinnedSheet by remember { mutableStateOf(false) }
+    var pinLimitDialogState by remember { mutableStateOf<Pair<ChatMessageEntity, List<PinnedMessageSummary>>?>(null) }
+    var activePinBannerIndex by remember { mutableStateOf(0) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showKlipdrop by remember { mutableStateOf(false) }
     var showMediaSheet by remember { mutableStateOf(false) }
     var showDisappearingDialog by remember { mutableStateOf(false) }
     var safetyInfo by remember { mutableStateOf<SafetyNumberInfo?>(null) }
     var greetingSticker by remember { mutableStateOf<KlipdropItem?>(null) }
+
+    val messagesById = remember(messages) { messages.associateBy { it.clientMessageId } }
+    val pinnedMessages = remember(conversation.pinnedMessagesJson) { conversation.pinnedMessages }
 
     // Voice note composer state
     var isRecording by remember { mutableStateOf(false) }
@@ -360,6 +390,26 @@ fun ChatRoomScreen(
                 }
             }
 
+            if (pinnedMessages.isNotEmpty()) {
+                PinnedMessagesBanner(
+                    pins = pinnedMessages,
+                    messagesById = messagesById,
+                    activeIndex = activePinBannerIndex,
+                    accentColor = themeColors.accent,
+                    onTapBanner = { pin ->
+                        val idx = messages.indexOfFirst { it.clientMessageId == pin.clientMessageId }
+                        if (idx >= 0) {
+                            scope.launch { listState.animateScrollToItem(idx) }
+                        }
+                        if (pinnedMessages.size > 1) {
+                            activePinBannerIndex = (activePinBannerIndex + 1) % pinnedMessages.size
+                        }
+                    },
+                    onOpenPinsList = { showPinnedSheet = true },
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+            }
+
             // Messages or empty greeting sticker card
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (messages.isEmpty()) {
@@ -416,56 +466,43 @@ fun ChatRoomScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             items(messages, key = { it.clientMessageId }) { msg ->
-                                ChatMessageBubble(
-                                    msg = msg,
-                                    conversation = conversation,
-                                    viewportHeightPx = viewportHeightPx,
-                                    themeColors = themeColors,
-                                    bubbleMaxWidth = bubbleMaxWidth,
-                                    imageLoader = imageLoader,
-                                    isPlaying = playingMessageId == msg.clientMessageId,
-                                    onTogglePlay = {
-                                        val path = msg.localMediaPath ?: return@ChatMessageBubble
-                                        voiceController.togglePlayback(
-                                            messageId = msg.clientMessageId,
-                                            file = File(path),
-                                            onCompleted = {
-                                                if (msg.isViewOnce && !msg.isOutgoing && !msg.viewOnceConsumed) {
-                                                    onConsumeViewOnce(msg)
-                                                }
-                                            },
-                                            onStateChanged = { playingMessageId = it }
-                                        )
-                                    },
-                                    onReply = { replyTarget = msg },
-                                    onCopy = {
-                                        if (conversation.canCopyMessage && msg.bodyText.isNotBlank()) {
-                                            clipboard.setText(AnnotatedString(msg.bodyText))
-                                            onFeedback("Copied")
-                                        }
-                                    },
-                                    onShare = {
-                                        if (conversation.canShareChats && !msg.isViewOnce) {
-                                            val shareContent = msg.bodyText.ifBlank { msg.mediaUrl.orEmpty() }
-                                            if (shareContent.isNotBlank()) {
-                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, shareContent)
-                                                }
-                                                runCatching { context.startActivity(Intent.createChooser(sendIntent, "Share")) }
-                                            }
-                                        }
-                                    },
-                                    onSaveMedia = {
-                                        if (conversation.canSaveMedia && !msg.isViewOnce) {
-                                            scope.launch {
-                                                val saved = saveChatMediaToDownloads(context, msg)
-                                                onFeedback(if (saved) "Saved" else "Save failed")
-                                            }
-                                        }
-                                    },
-                                    onRetry = { onRetryMessage(msg) }
-                                )
+                                val isDisintegrating = disintegratingMessageIds.contains(msg.clientMessageId)
+                                DisintegratingMessageContainer(
+                                    messageKey = msg.clientMessageId,
+                                    contentKind = msg.contentKind,
+                                    baseColor = if (msg.isOutgoing) themeColors.accent else themeColors.incomingSurface,
+                                    isDisintegrating = isDisintegrating,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    ChatMessageBubble(
+                                        msg = msg,
+                                        conversation = conversation,
+                                        viewportHeightPx = viewportHeightPx,
+                                        themeColors = themeColors,
+                                        bubbleMaxWidth = bubbleMaxWidth,
+                                        imageLoader = imageLoader,
+                                        isPlaying = playingMessageId == msg.clientMessageId,
+                                        onTogglePlay = {
+                                            val path = msg.localMediaPath ?: return@ChatMessageBubble
+                                            voiceController.togglePlayback(
+                                                messageId = msg.clientMessageId,
+                                                file = File(path),
+                                                onCompleted = {
+                                                    if (msg.isViewOnce && !msg.isOutgoing && !msg.viewOnceConsumed) {
+                                                        onConsumeViewOnce(msg)
+                                                    }
+                                                },
+                                                onStateChanged = { playingMessageId = it }
+                                            )
+                                        },
+                                        onLongPress = { activeContextMessage = msg },
+                                        onToggleReaction = { emoji -> onReactToMessage(msg, emoji) },
+                                        onOpenForwardedProfile = { uid, name, avatar ->
+                                            onOpenForwardedProfile(uid, name, avatar)
+                                        },
+                                        onRetry = { onRetryMessage(msg) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -519,6 +556,49 @@ fun ChatRoomScreen(
                             Icon(
                                 LucideIcons.X,
                                 contentDescription = "Cancel reply",
+                                tint = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Inline edit bar
+            AnimatedVisibility(visible = editTarget != null) {
+                editTarget?.let { et ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 840.dp)
+                            .align(Alignment.CenterHorizontally)
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("chat_edit_bar"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(LucideIcons.Pencil, contentDescription = null, tint = themeColors.accent, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = et.bodyText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface
+                        )
+                        IconButton(
+                            onClick = {
+                                editTarget = null
+                                draftText = ""
+                            },
+                            modifier = Modifier.testTag("chat_cancel_edit_button")
+                        ) {
+                            Icon(
+                                LucideIcons.X,
+                                contentDescription = "Cancel edit",
                                 tint = if (isDark) Color.White else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -670,15 +750,26 @@ fun ChatRoomScreen(
                                 onClick = {
                                     val txt = draftText.trim()
                                     if (txt.isNotEmpty()) {
-                                        onSendText(txt, replyTarget)
+                                        val editing = editTarget
+                                        if (editing != null) {
+                                            onEditMessage(editing, txt)
+                                            editTarget = null
+                                        } else {
+                                            onSendText(txt, replyTarget)
+                                            replyTarget = null
+                                        }
                                         draftText = ""
-                                        replyTarget = null
                                         if (conversation.showTyping) onTypingChanged(false)
                                     }
                                 },
                                 modifier = Modifier.testTag("chat_send_button")
                             ) {
-                                Icon(LucideIcons.PaperPlaneFilled, contentDescription = "Send", tint = Color.White, modifier = Modifier.size(20.dp))
+                                Icon(
+                                    imageVector = if (editTarget != null) LucideIcons.Check else LucideIcons.PaperPlaneFilled,
+                                    contentDescription = if (editTarget != null) "Save" else "Send",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
                     } else {
@@ -717,6 +808,58 @@ fun ChatRoomScreen(
                 }
             }
         }
+
+        // Exact Telegram-style floating long-press context menu overlay across ALL message types.
+        activeContextMessage?.let { targetMsg ->
+            val isPinned = pinnedMessages.any { it.clientMessageId == targetMsg.clientMessageId }
+            val resolvedActions = MessageActionPolicy.resolveActions(
+                msg = targetMsg,
+                canCopyMessage = conversation.canCopyMessage,
+                canForwardMessage = conversation.canForward,
+                isPinned = isPinned
+            )
+            val viewerSelectedEmojis = targetMsg.reactions
+                .filter { it.userId == conversation.ownerUserId }
+                .map { it.emoji }
+                .toSet()
+            MessageContextMenuOverlay(
+                actions = resolvedActions,
+                selectedEmojisByViewer = viewerSelectedEmojis,
+                onReact = { emoji -> onReactToMessage(targetMsg, emoji) },
+                onReply = {
+                    editTarget = null
+                    replyTarget = targetMsg
+                },
+                onCopy = {
+                    if (conversation.canCopyMessage && targetMsg.bodyText.isNotBlank()) {
+                        clipboard.setText(AnnotatedString(targetMsg.bodyText))
+                        onFeedback("Copied")
+                    }
+                },
+                onForward = {
+                    if (conversation.canForward && !targetMsg.isViewOnce) {
+                        forwardSourceMessage = targetMsg
+                    }
+                },
+                onTogglePin = {
+                    if (isPinned) {
+                        onUnpinMessage(conversation.conversationId, targetMsg.clientMessageId)
+                    } else {
+                        onPinMessage(targetMsg) { activePins ->
+                            pinLimitDialogState = targetMsg to activePins
+                        }
+                    }
+                },
+                onEdit = {
+                    replyTarget = null
+                    editTarget = targetMsg
+                    draftText = targetMsg.bodyText
+                },
+                onDeleteForMe = { onDeleteForMe(targetMsg) },
+                onDeleteForEveryone = { onDeleteForEveryone(targetMsg) },
+                onDismiss = { activeContextMessage = null }
+            )
+        }
     }
 
     if (showKlipdrop) {
@@ -746,6 +889,44 @@ fun ChatRoomScreen(
     safetyInfo?.let { info ->
         SafetyNumberDialog(info = info, onDismiss = { safetyInfo = null })
     }
+
+    forwardSourceMessage?.let { srcMsg ->
+        ForwardPickerSheet(
+            conversations = allConversations,
+            onConfirmForward = { targets ->
+                forwardSourceMessage = null
+                onForwardMessage(srcMsg, targets)
+            },
+            onDismiss = { forwardSourceMessage = null }
+        )
+    }
+
+    if (showPinnedSheet) {
+        PinnedMessagesSheet(
+            pins = pinnedMessages,
+            messagesById = messagesById,
+            onJumpToMessage = { msgId ->
+                val idx = messages.indexOfFirst { it.clientMessageId == msgId }
+                if (idx >= 0) {
+                    scope.launch { listState.animateScrollToItem(idx) }
+                }
+            },
+            onUnpin = { msgId -> onUnpinMessage(conversation.conversationId, msgId) },
+            onDismiss = { showPinnedSheet = false }
+        )
+    }
+
+    pinLimitDialogState?.let { (pendingMsg, activePins) ->
+        PinLimitReplaceDialog(
+            activePins = activePins,
+            messagesById = messagesById,
+            onUnpinAndReplace = { unpinId ->
+                pinLimitDialogState = null
+                onReplacePinnedMessage(conversation.conversationId, unpinId, pendingMsg.clientMessageId)
+            },
+            onDismiss = { pinLimitDialogState = null }
+        )
+    }
 }
 
 @Composable
@@ -758,14 +939,12 @@ private fun ChatMessageBubble(
     imageLoader: coil.ImageLoader,
     isPlaying: Boolean,
     onTogglePlay: () -> Unit,
-    onReply: () -> Unit,
-    onCopy: () -> Unit,
-    onShare: () -> Unit,
-    onSaveMedia: () -> Unit,
+    onLongPress: () -> Unit,
+    onToggleReaction: (String) -> Unit,
+    onOpenForwardedProfile: (String, String, String?) -> Unit,
     onRetry: () -> Unit
 ) {
     var bubbleYFraction by remember { mutableFloatStateOf(0.5f) }
-    var actionsMenuOpen by remember { mutableStateOf(false) }
     val topColor = themeColors.scrollColor(bubbleYFraction)
     val bottomColor = themeColors.scrollColor((bubbleYFraction + 0.14f).coerceAtMost(1f))
     val timeStr = remember(msg.timestampEpochMs) {
@@ -782,7 +961,8 @@ private fun ChatMessageBubble(
             showDeliveryStatus = conversation.showDeliveryStatus
         )
     }
-    val hasMedia = !msg.mediaUrl.isNullOrBlank() || !msg.localMediaPath.isNullOrBlank()
+    val isEdited = msg.editedAtEpochMs != null
+    val fwd = msg.forwardedFrom
 
     Row(
         modifier = Modifier
@@ -792,15 +972,27 @@ private fun ChatMessageBubble(
             },
         horizontalArrangement = if (msg.isOutgoing) Arrangement.End else Arrangement.Start
     ) {
-        Box {
+        Column(
+            horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start
+        ) {
             val isVisualSticker = kind == MessageContentKind.STICKER || kind == MessageContentKind.GIF || kind == MessageContentKind.CLIP
             if (isVisualSticker && !msg.mediaUrl.isNullOrBlank()) {
                 Column(
                     horizontalAlignment = if (msg.isOutgoing) Alignment.End else Alignment.Start,
                     modifier = Modifier.pointerInput(msg.clientMessageId) {
-                        detectTapGestures(onLongPress = { actionsMenuOpen = true })
+                        detectTapGestures(onLongPress = { onLongPress() })
                     }
                 ) {
+                    if (fwd != null) {
+                        ForwardedFromHeader(
+                            name = fwd.displayName.ifBlank { "Telefam" },
+                            avatarUrl = fwd.avatarUrl,
+                            tint = Color.White,
+                            inOverlay = true,
+                            onClick = { onOpenForwardedProfile(fwd.userId, fwd.displayName, fwd.avatarUrl) }
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                    }
                     AsyncImage(
                         model = msg.mediaUrl,
                         imageLoader = imageLoader,
@@ -811,7 +1003,7 @@ private fun ChatMessageBubble(
                             .clip(RoundedCornerShape(18.dp))
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    MessageMetaRow(timeStr, msg.isOutgoing, tickState, Color.White.copy(alpha = 0.9f), inOverlay = true, onRetry = onRetry)
+                    MessageMetaRow(timeStr, isEdited, msg.isOutgoing, tickState, Color.White.copy(alpha = 0.9f), inOverlay = true, onRetry = onRetry)
                 }
             } else {
                 val bubbleMod = if (msg.isOutgoing) {
@@ -825,10 +1017,20 @@ private fun ChatMessageBubble(
                         .widthIn(max = bubbleMaxWidth)
                         .then(bubbleMod)
                         .pointerInput(msg.clientMessageId) {
-                            detectTapGestures(onLongPress = { actionsMenuOpen = true })
+                            detectTapGestures(onLongPress = { onLongPress() })
                         }
                         .padding(horizontal = 13.dp, vertical = 8.dp)
                 ) {
+                    if (fwd != null) {
+                        ForwardedFromHeader(
+                            name = fwd.displayName.ifBlank { "Telefam" },
+                            avatarUrl = fwd.avatarUrl,
+                            tint = textColor.copy(alpha = 0.9f),
+                            inOverlay = false,
+                            onClick = { onOpenForwardedProfile(fwd.userId, fwd.displayName, fwd.avatarUrl) }
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                    }
                     if (!msg.replyPreview.isNullOrBlank()) {
                         Box(
                             modifier = Modifier
@@ -856,7 +1058,12 @@ private fun ChatMessageBubble(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.clickable(onClick = onTogglePlay)
+                                modifier = Modifier.pointerInput(msg.clientMessageId) {
+                                    detectTapGestures(
+                                        onTap = { onTogglePlay() },
+                                        onLongPress = { onLongPress() }
+                                    )
+                                }
                             ) {
                                 Icon(
                                     imageVector = if (isPlaying) LucideIcons.Pause else LucideIcons.Play,
@@ -876,49 +1083,96 @@ private fun ChatMessageBubble(
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Box(modifier = Modifier.align(Alignment.End)) {
-                        MessageMetaRow(timeStr, msg.isOutgoing, tickState, textColor.copy(alpha = 0.78f), inOverlay = false, onRetry = onRetry)
+                        MessageMetaRow(timeStr, isEdited, msg.isOutgoing, tickState, textColor.copy(alpha = 0.78f), inOverlay = false, onRetry = onRetry)
                     }
                 }
             }
 
-            DropdownMenu(
-                expanded = actionsMenuOpen,
-                onDismissRequest = { actionsMenuOpen = false }
-            ) {
-                DropdownMenuItem(
-                    text = { Text("Reply") },
-                    leadingIcon = { Icon(LucideIcons.Reply, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    onClick = { actionsMenuOpen = false; onReply() }
+            if (msg.reactions.isNotEmpty()) {
+                MessageReactionsRow(
+                    reactions = msg.reactions,
+                    ownerUserId = conversation.ownerUserId,
+                    accentColor = themeColors.accent,
+                    isOutgoing = msg.isOutgoing,
+                    onToggleReaction = onToggleReaction
                 )
-                if (conversation.canCopyMessage && msg.bodyText.isNotBlank()) {
-                    DropdownMenuItem(
-                        text = { Text("Copy") },
-                        leadingIcon = { Icon(LucideIcons.Copy, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                        onClick = { actionsMenuOpen = false; onCopy() }
-                    )
-                }
-                if (conversation.canShareChats && !msg.isViewOnce) {
-                    DropdownMenuItem(
-                        text = { Text("Share") },
-                        leadingIcon = { Icon(LucideIcons.Share2, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                        onClick = { actionsMenuOpen = false; onShare() }
-                    )
-                }
-                if (conversation.canSaveMedia && !msg.isViewOnce && hasMedia) {
-                    DropdownMenuItem(
-                        text = { Text("Save media") },
-                        leadingIcon = { Icon(LucideIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                        onClick = { actionsMenuOpen = false; onSaveMedia() }
-                    )
-                }
             }
         }
     }
 }
 
 @Composable
+private fun ForwardedFromHeader(
+    name: String,
+    avatarUrl: String?,
+    tint: Color,
+    inOverlay: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = (if (inOverlay) {
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        } else {
+            Modifier.clip(RoundedCornerShape(8.dp))
+        })
+            .clickable(onClick = onClick)
+            .testTag("forwarded_from_header")
+    ) {
+        Icon(
+            imageVector = LucideIcons.Forward,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(12.dp)
+        )
+        Text(
+            text = "Forwarded from",
+            fontSize = 11.sp,
+            color = tint.copy(alpha = 0.88f),
+            maxLines = 1
+        )
+        if (!avatarUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = avatarUrl,
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(16.dp).clip(CircleShape)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(tint.copy(alpha = 0.25f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = name.take(1).uppercase(),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tint
+                )
+            }
+        }
+        Text(
+            text = name,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun MessageMetaRow(
     timeStr: String,
+    isEdited: Boolean,
     isOutgoing: Boolean,
     tickState: MessageTickState,
     tint: Color,
@@ -939,6 +1193,9 @@ private fun MessageMetaRow(
             } else base
         }
     ) {
+        if (isEdited) {
+            Text("edited", fontSize = 10.sp, color = tint.copy(alpha = 0.85f))
+        }
         Text(timeStr, fontSize = 10.sp, color = tint)
         if (isOutgoing) {
             when (tickState) {

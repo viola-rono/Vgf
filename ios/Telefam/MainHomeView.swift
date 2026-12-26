@@ -65,6 +65,7 @@ struct MainHomeView: View {
     @State private var ownerSocialListKind: SocialListKind?
     @StateObject private var chatsStore = ChatsStore()
     @StateObject private var storiesStore = StoriesStore()
+    @StateObject private var postUploadService: PostUploadServiceIOS
     @ObservedObject private var pushManager = TelefamPushManager.shared
     @State private var activeChat: ChatConversationItem?
     @State private var showStoryCreator = false
@@ -91,6 +92,7 @@ struct MainHomeView: View {
         self.onAvatarUpdated = onAvatarUpdated
         self.onSignOut = onSignOut
         _selectedTab = State(initialValue: initialTab)
+        _postUploadService = StateObject(wrappedValue: PostUploadServiceIOS(authClient: authClient))
     }
 
     private var screenBg: Color {
@@ -124,8 +126,9 @@ struct MainHomeView: View {
             VStack(spacing: 0) {
                 let isFullBleedProfile = (selectedTab == .profile && headerDestination == nil)
                 let isFullBleedChats = (selectedTab == .chats && headerDestination == nil)
+                let isFullBleedPost = (selectedTab == .post && headerDestination == nil)
 
-                if !isFullBleedProfile && !isFullBleedChats {
+                if !isFullBleedProfile && !isFullBleedChats && !isFullBleedPost {
                     // Header bar matching uploaded screenshot (no fake notification counts)
                     if let headerDest = headerDestination {
                         HStack(spacing: 6) {
@@ -188,7 +191,7 @@ struct MainHomeView: View {
                     Rectangle().fill(dividerColor).frame(height: 1)
                 }
 
-                if !isOnline && !isFullBleedProfile {
+                if !isOnline && !isFullBleedProfile && !isFullBleedPost {
                     Label("Offline mode — staying signed in until connection returns.", systemImage: "wifi.slash")
                         .font(.inter(12, weight: .medium))
                         .foregroundColor(.primary)
@@ -258,6 +261,20 @@ struct MainHomeView: View {
                             onSignOut()
                         }
                     )
+                } else if isFullBleedPost {
+                    let cachedProfile = authClient.ownerProfileStore.readProfile(ownerUserId: ownerUserId)
+                    CreatePostViewIOS(
+                        displayName: cachedProfile?.displayName ?? "Telefam",
+                        avatar: profileAvatar,
+                        isVerified: cachedProfile?.isVerified ?? false,
+                        uploadService: postUploadService,
+                        onClose: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                selectedTab = .home
+                                headerDestination = nil
+                            }
+                        }
+                    )
                 } else if selectedTab == .home && headerDestination == nil {
                     ScrollView {
                         VStack(spacing: 0) {
@@ -324,6 +341,7 @@ struct MainHomeView: View {
                 }
 
                 // Persistent 5-item bottom bar with elevated crimson + Post button
+                if !isFullBleedPost {
                 ZStack(alignment: .top) {
                     barBg.ignoresSafeArea(edges: .bottom)
                     Rectangle().fill(dividerColor).frame(height: 1)
@@ -442,6 +460,7 @@ struct MainHomeView: View {
                     .padding(.bottom, 4)
                 }
                 .frame(height: 66)
+                }
             }
 
             if let topRoute = profileStack.last {
@@ -480,6 +499,15 @@ struct MainHomeView: View {
                                 userId: chat.peerUserId,
                                 username: chat.peerUsername,
                                 seedDisplayName: chat.effectiveDisplayName
+                            )
+                        )
+                    },
+                    onOpenForwardedProfile: { userId, displayName, _ in
+                        openUserProfile(
+                            UserProfileRoute(
+                                userId: userId,
+                                username: "",
+                                seedDisplayName: displayName
                             )
                         )
                     }

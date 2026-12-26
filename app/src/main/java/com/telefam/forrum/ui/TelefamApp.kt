@@ -188,6 +188,15 @@ fun TelefamApp(
                     onFetchChatSafetyNumber = viewModel::fetchActiveChatSafetyNumber,
                     onConsumeViewOnce = viewModel::consumeViewOnce,
                     onRetryChatMessage = viewModel::retryChatMessage,
+                    onReactChatMessage = viewModel::reactToChatMessage,
+                    onEditChatMessage = viewModel::editChatMessage,
+                    onPinChatMessage = viewModel::pinChatMessage,
+                    onUnpinChatMessage = viewModel::unpinChatMessage,
+                    onReplacePinnedChatMessage = viewModel::replacePinnedChatMessage,
+                    onDeleteChatMessageForMe = viewModel::deleteChatMessageForMe,
+                    onUnsendChatMessageForEveryone = viewModel::unsendChatMessageForEveryone,
+                    onForwardChatMessage = viewModel::forwardChatMessage,
+                    onOpenForwardedSenderProfile = viewModel::openForwardedSenderProfile,
                     onSetShowChatsSettings = viewModel::setShowChatsSettings,
                     onSetShowChatPrivacy = viewModel::setShowChatPrivacyScreen,
                     onSetShowMessageRequests = viewModel::setShowMessageRequestsScreen,
@@ -225,7 +234,9 @@ fun TelefamApp(
                     storyRepository = viewModel.storyRepository,
                     onSubmitStory = viewModel::submitStory,
                     onReplyToStoryInInbox = viewModel::replyToStoryInInbox,
-                    onBlockStoryUser = viewModel::blockStoryUser
+                    onBlockStoryUser = viewModel::blockStoryUser,
+                    postApi = viewModel.postApi,
+                    onResolvePostDuplicate = viewModel::resolvePostDuplicate
                 )
             }
         }

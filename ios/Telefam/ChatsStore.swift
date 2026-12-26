@@ -66,9 +66,33 @@ struct ChatPrivacySettingsIOS: Codable, Equatable {
     var whoCanShareChats: ChatPrivacyToggleOption = .anyone
     var whoCanSaveMedia: ChatPrivacyToggleOption = .anyone
     var whoCanCopyMessage: ChatPrivacyToggleOption = .anyone
+    var whoCanForward: ChatPrivacyToggleOption = .anyone
     var onlineIndicators: ChatPrivacyToggleOption = .anyone
     var lastSeen: ChatPrivacyToggleOption = .anyone
     var whoCanMessage: WhoCanMessageOptionIOS = .anyone
+
+    enum CodingKeys: String, CodingKey {
+        case readReceipts, deliveryStatus, typingIndicators
+        case whoCanScreenshot, whoCanShareChats, whoCanSaveMedia
+        case whoCanCopyMessage, whoCanForward, onlineIndicators, lastSeen, whoCanMessage
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        readReceipts = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .readReceipts) ?? .anyone
+        deliveryStatus = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .deliveryStatus) ?? .anyone
+        typingIndicators = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .typingIndicators) ?? .anyone
+        whoCanScreenshot = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .whoCanScreenshot) ?? .anyone
+        whoCanShareChats = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .whoCanShareChats) ?? .anyone
+        whoCanSaveMedia = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .whoCanSaveMedia) ?? .anyone
+        whoCanCopyMessage = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .whoCanCopyMessage) ?? .anyone
+        whoCanForward = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .whoCanForward) ?? .anyone
+        onlineIndicators = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .onlineIndicators) ?? .anyone
+        lastSeen = try c.decodeIfPresent(ChatPrivacyToggleOption.self, forKey: .lastSeen) ?? .anyone
+        whoCanMessage = try c.decodeIfPresent(WhoCanMessageOptionIOS.self, forKey: .whoCanMessage) ?? .anyone
+    }
 }
 
 struct EffectiveChatPrivacyIOS: Codable, Equatable {
@@ -79,10 +103,108 @@ struct EffectiveChatPrivacyIOS: Codable, Equatable {
     var canShareChats: Bool = true
     var canSaveMedia: Bool = true
     var canCopyMessage: Bool = true
+    var canForward: Bool = true
     var showOnline: Bool = true
     var showLastSeen: Bool = true
 
     static let allAllowed = EffectiveChatPrivacyIOS()
+
+    enum CodingKeys: String, CodingKey {
+        case showReadReceipts, showDeliveryStatus, showTyping
+        case canScreenshot, canShareChats, canSaveMedia
+        case canCopyMessage, canForward, showOnline, showLastSeen
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        showReadReceipts = try c.decodeIfPresent(Bool.self, forKey: .showReadReceipts) ?? true
+        showDeliveryStatus = try c.decodeIfPresent(Bool.self, forKey: .showDeliveryStatus) ?? true
+        showTyping = try c.decodeIfPresent(Bool.self, forKey: .showTyping) ?? true
+        canScreenshot = try c.decodeIfPresent(Bool.self, forKey: .canScreenshot) ?? true
+        canShareChats = try c.decodeIfPresent(Bool.self, forKey: .canShareChats) ?? true
+        canSaveMedia = try c.decodeIfPresent(Bool.self, forKey: .canSaveMedia) ?? true
+        canCopyMessage = try c.decodeIfPresent(Bool.self, forKey: .canCopyMessage) ?? true
+        canForward = try c.decodeIfPresent(Bool.self, forKey: .canForward) ?? true
+        showOnline = try c.decodeIfPresent(Bool.self, forKey: .showOnline) ?? true
+        showLastSeen = try c.decodeIfPresent(Bool.self, forKey: .showLastSeen) ?? true
+    }
+}
+
+struct MessageReactionIOS: Codable, Equatable, Hashable {
+    let userId: String
+    let emoji: String
+}
+
+struct PinnedMessageIOS: Codable, Equatable, Identifiable {
+    let conversationId: String
+    let clientMessageId: String
+    let contentKind: String
+    let pinnedByUserId: String?
+    let pinnedAtEpochMs: Int64
+    var id: String { clientMessageId }
+}
+
+struct ForwardedFromIOS: Codable, Equatable {
+    let userId: String
+    let displayName: String
+    let username: String
+    let avatarUrl: String?
+}
+
+struct MessageContextActionsIOS: Equatable {
+    let showReply: Bool
+    let showCopy: Bool
+    let showForward: Bool
+    let showPin: Bool
+    let isPinned: Bool
+    let showEdit: Bool
+    let showDeleteForMe: Bool
+    let showDeleteForEveryone: Bool
+}
+
+enum PinActionOutcomeIOS {
+    case pinned([PinnedMessageIOS])
+    case limitReached([PinnedMessageIOS])
+    case failed(String)
+}
+
+enum MessageActionPolicyIOS {
+    static let maxPins = 3
+    static let quickEmojis = ["❤️", "👍", "👎", "🔥", "🥰", "👏", "😀"]
+    static let extendedEmojis = [
+        "😂", "😮", "😢", "🙏", "🎉", "💯", "😍", "🤔",
+        "🤝", "✨", "😎", "🥳", "🤯", "😇", "👀", "🫡",
+        "💪", "🙌", "🤩", "😘", "😤", "💔", "⭐", "🚀"
+    ]
+
+    static func resolveActions(
+        msg: ChatMessageItem,
+        canCopyMessage: Bool,
+        canForwardMessage: Bool,
+        isPinned: Bool
+    ) -> MessageContextActionsIOS {
+        let isText = msg.msgType == .text
+        let hasText = !msg.bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isSynced = !msg.messageId.hasPrefix("local_")
+        let isNotUnsent = msg.unsentAtEpochMs == nil
+        return MessageContextActionsIOS(
+            showReply: isNotUnsent,
+            showCopy: isNotUnsent && !msg.isViewOnce && isText && hasText && canCopyMessage,
+            showForward: isNotUnsent && !msg.isViewOnce && canForwardMessage,
+            showPin: isNotUnsent && !msg.isViewOnce && isSynced,
+            isPinned: isPinned,
+            showEdit: isNotUnsent && msg.isFromMe && isText && !msg.isViewOnce,
+            showDeleteForMe: true,
+            showDeleteForEveryone: isNotUnsent && msg.isFromMe
+        )
+    }
+
+    static func decrementUnreadSafely(currentUnread: Int, delta: Int, authoritativeCount: Int?) -> Int {
+        if let auth = authoritativeCount, auth >= 0 { return auth }
+        return max(0, currentUnread + delta)
+    }
 }
 
 struct ChatConversationItem: Identifiable, Codable, Equatable {
@@ -110,6 +232,7 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
     var peerLastReadAtEpochMs: Int64 = 0
     var peerLastDeliveredAtEpochMs: Int64 = 0
     var effectivePrivacy: EffectiveChatPrivacyIOS = .allAllowed
+    var pinnedMessages: [PinnedMessageIOS] = []
 
     var id: String { conversationId }
     var effectiveDisplayName: String {
@@ -131,7 +254,7 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
         case lastMessagePreview, lastMessageFromMe, lastMessageStatus
         case lastMessageIsViewOnce, lastMessageTimestampMs, unreadCount
         case requestStatus, requestedById, peerLastReadAtEpochMs
-        case peerLastDeliveredAtEpochMs, effectivePrivacy
+        case peerLastDeliveredAtEpochMs, effectivePrivacy, pinnedMessages
     }
 
     init(
@@ -158,7 +281,8 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
         requestedById: String? = nil,
         peerLastReadAtEpochMs: Int64 = 0,
         peerLastDeliveredAtEpochMs: Int64 = 0,
-        effectivePrivacy: EffectiveChatPrivacyIOS = .allAllowed
+        effectivePrivacy: EffectiveChatPrivacyIOS = .allAllowed,
+        pinnedMessages: [PinnedMessageIOS] = []
     ) {
         self.conversationId = conversationId
         self.peerUserId = peerUserId
@@ -184,6 +308,7 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
         self.peerLastReadAtEpochMs = peerLastReadAtEpochMs
         self.peerLastDeliveredAtEpochMs = peerLastDeliveredAtEpochMs
         self.effectivePrivacy = effectivePrivacy
+        self.pinnedMessages = pinnedMessages
     }
 
     init(from decoder: Decoder) throws {
@@ -212,6 +337,7 @@ struct ChatConversationItem: Identifiable, Codable, Equatable {
         peerLastReadAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .peerLastReadAtEpochMs) ?? 0
         peerLastDeliveredAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .peerLastDeliveredAtEpochMs) ?? 0
         effectivePrivacy = try c.decodeIfPresent(EffectiveChatPrivacyIOS.self, forKey: .effectivePrivacy) ?? .allAllowed
+        pinnedMessages = try c.decodeIfPresent([PinnedMessageIOS].self, forKey: .pinnedMessages) ?? []
     }
 }
 
@@ -232,8 +358,15 @@ struct ChatMessageItem: Identifiable, Codable, Equatable {
     var timestampMs: Int64
     var status: ChatDeliveryStatus
     var clientIdempotencyKey: String
+    var editedAtEpochMs: Int64? = nil
+    var unsentAtEpochMs: Int64? = nil
+    var forwardedFrom: ForwardedFromIOS? = nil
+    var reactions: [MessageReactionIOS] = []
 
     var id: String { messageId }
+    var actionClientMessageId: String {
+        clientIdempotencyKey.isEmpty ? messageId : clientIdempotencyKey
+    }
 }
 
 // MARK: - Zero-Knowledge PIN Crypto (PBKDF2-HMAC-SHA256 + AES-256-GCM)
@@ -455,10 +588,12 @@ final class ChatsStore: ObservableObject {
     @Published var isLoadingRequests = false
     @Published var privacySettings = ChatPrivacySettingsIOS()
     @Published var messagesByConvo: [String: [ChatMessageItem]] = [:]
+    @Published var disintegratingMessageIds: Set<String> = []
     @Published var isSyncing = false
     @Published var hasPinBackup = false
     @Published var tabBadgeHiddenUpTo = 0
 
+    var currentOwnerUserId: String { ownerUserId }
     var totalUnread: Int { conversations.reduce(0) { $0 + $1.unreadCount } }
     var visibleTabBadge: Int { totalUnread > tabBadgeHiddenUpTo ? totalUnread : 0 }
 
@@ -774,7 +909,7 @@ final class ChatsStore: ObservableObject {
         guard let rawText,
               let data = rawText.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = json["type"] as? String else {
+              let type = (json["event"] as? String) ?? (json["type"] as? String) else {
             await refreshConversations()
             return
         }
@@ -789,14 +924,14 @@ final class ChatsStore: ObservableObject {
             await refreshPendingRequestCount()
         case "read_receipt":
             if let convId = json["conversationId"] as? String,
-               let ts = json["readUpToEpochMs"] as? Int64,
+               let ts = (json["readUpToEpochMs"] as? NSNumber)?.int64Value,
                let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
                 conversations[idx].peerLastReadAtEpochMs = max(conversations[idx].peerLastReadAtEpochMs, ts)
                 saveCachedConversations()
             }
         case "delivery_receipt":
             if let convId = json["conversationId"] as? String,
-               let ts = json["deliveredUpToEpochMs"] as? Int64,
+               let ts = (json["deliveredUpToEpochMs"] as? NSNumber)?.int64Value,
                let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
                 conversations[idx].peerLastDeliveredAtEpochMs = max(conversations[idx].peerLastDeliveredAtEpochMs, ts)
                 saveCachedConversations()
@@ -807,9 +942,265 @@ final class ChatsStore: ObservableObject {
                let idx = conversations.firstIndex(where: { $0.peerUserId == senderId }) {
                 conversations[idx].isTyping = isTyping && conversations[idx].effectivePrivacy.showTyping
             }
+        case "message_reaction":
+            if let convId = json["conversationId"] as? String,
+               let msgId = json["clientMessageId"] as? String,
+               let rawArr = json["reactions"] as? [[String: Any]] {
+                let reactions = rawArr.compactMap { dict -> MessageReactionIOS? in
+                    guard let uid = dict["userId"] as? String, let emoji = dict["emoji"] as? String else { return nil }
+                    return MessageReactionIOS(userId: uid, emoji: emoji)
+                }
+                if var arr = messagesByConvo[convId],
+                   let idx = arr.firstIndex(where: { $0.actionClientMessageId == msgId || $0.messageId == msgId }) {
+                    arr[idx].reactions = reactions
+                    messagesByConvo[convId] = arr
+                }
+            }
+        case "message_edited":
+            if let convId = json["conversationId"] as? String,
+               let msgId = json["clientMessageId"] as? String,
+               let editedAt = (json["editedAtEpochMs"] as? NSNumber)?.int64Value {
+                if var arr = messagesByConvo[convId],
+                   let idx = arr.firstIndex(where: { $0.actionClientMessageId == msgId || $0.messageId == msgId }) {
+                    arr[idx].editedAtEpochMs = editedAt
+                    messagesByConvo[convId] = arr
+                }
+            }
+        case "message_pinned", "message_unpinned":
+            if let convId = json["conversationId"] as? String {
+                let pins = parsePinArray(json["activePins"] as? [[String: Any]])
+                if let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
+                    conversations[idx].pinnedMessages = pins
+                    saveCachedConversations()
+                }
+            }
+        case "message_deleted_for_me":
+            if let convId = json["conversationId"] as? String,
+               let msgId = json["clientMessageId"] as? String {
+                messagesByConvo[convId]?.removeAll { $0.actionClientMessageId == msgId || $0.messageId == msgId }
+            }
+        case "message_unsent":
+            if let convId = json["conversationId"] as? String,
+               let msgId = json["clientMessageId"] as? String {
+                let senderId = json["senderId"] as? String ?? ""
+                let pins = parsePinArray(json["activePins"] as? [[String: Any]])
+                if let idx = conversations.firstIndex(where: { $0.conversationId == convId }) {
+                    conversations[idx].pinnedMessages = pins
+                    // Decrement unread count in real time exclusively for the recipient.
+                    if senderId != ownerUserId {
+                        let authCount = (json["recipientUnreadCount"] as? NSNumber)?.intValue
+                        let delta = (json["unreadCountDelta"] as? NSNumber)?.intValue ?? 0
+                        conversations[idx].unreadCount = MessageActionPolicyIOS.decrementUnreadSafely(
+                            currentUnread: conversations[idx].unreadCount,
+                            delta: delta,
+                            authoritativeCount: authCount
+                        )
+                    }
+                    saveCachedConversations()
+                }
+                triggerDisintegrateAndDelete(conversationId: convId, messageId: msgId)
+            }
         default:
             await refreshConversations()
         }
+    }
+
+    private func parsePinArray(_ raw: [[String: Any]]?) -> [PinnedMessageIOS] {
+        guard let raw else { return [] }
+        return raw.compactMap { dict in
+            guard let mid = dict["clientMessageId"] as? String, !mid.isEmpty else { return nil }
+            return PinnedMessageIOS(
+                conversationId: dict["conversationId"] as? String ?? "",
+                clientMessageId: mid,
+                contentKind: dict["contentKind"] as? String ?? "text",
+                pinnedByUserId: dict["pinnedByUserId"] as? String,
+                pinnedAtEpochMs: (dict["pinnedAtEpochMs"] as? NSNumber)?.int64Value ?? 0
+            )
+        }
+    }
+
+    func triggerDisintegrateAndDelete(conversationId: String, messageId: String) {
+        if !disintegratingMessageIds.contains(messageId) {
+            disintegratingMessageIds.insert(messageId)
+            Task { @MainActor in
+                // Allow 680 ms Telegram-style particle disintegration animation before removing row.
+                try? await Task.sleep(nanoseconds: 680_000_000)
+                messagesByConvo[conversationId]?.removeAll {
+                    $0.actionClientMessageId == messageId || $0.messageId == messageId
+                }
+                disintegratingMessageIds.remove(messageId)
+            }
+        }
+    }
+
+    func toggleReaction(conversationId: String, msg: ChatMessageItem, emoji: String) async {
+        let mid = msg.actionClientMessageId
+        guard var arr = messagesByConvo[conversationId],
+              let idx = arr.firstIndex(where: { $0.id == msg.id }) else { return }
+        let prev = arr[idx].reactions
+        let already = prev.contains { $0.userId == ownerUserId && $0.emoji == emoji }
+        arr[idx].reactions = already
+            ? prev.filter { !($0.userId == ownerUserId && $0.emoji == emoji) }
+            : prev + [MessageReactionIOS(userId: ownerUserId, emoji: emoji)]
+        messagesByConvo[conversationId] = arr
+
+        guard !mid.hasPrefix("local_"),
+              let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/\(conversationId)/messages/\(mid)/reaction"),
+              var req = client.authorizedRequest(url: url, method: "PUT") else { return }
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        struct Body: Codable { let emoji: String }
+        req.httpBody = try? JSONEncoder().encode(Body(emoji: emoji))
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                if var rollback = messagesByConvo[conversationId],
+                   let rIdx = rollback.firstIndex(where: { $0.id == msg.id }) {
+                    rollback[rIdx].reactions = prev
+                    messagesByConvo[conversationId] = rollback
+                }
+                return
+            }
+            struct Resp: Codable { let reactions: [MessageReactionIOS] }
+            if let decoded = try? JSONDecoder().decode(Resp.self, from: data),
+               var updated = messagesByConvo[conversationId],
+               let uIdx = updated.firstIndex(where: { $0.id == msg.id }) {
+                updated[uIdx].reactions = decoded.reactions
+                messagesByConvo[conversationId] = updated
+            }
+        } catch {
+            if var rollback = messagesByConvo[conversationId],
+               let rIdx = rollback.firstIndex(where: { $0.id == msg.id }) {
+                rollback[rIdx].reactions = prev
+                messagesByConvo[conversationId] = rollback
+            }
+        }
+    }
+
+    func editMessage(conversationId: String, msg: ChatMessageItem, newText: String) async -> Bool {
+        let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, msg.isFromMe,
+              var arr = messagesByConvo[conversationId],
+              let idx = arr.firstIndex(where: { $0.id == msg.id }) else { return false }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        arr[idx].bodyText = trimmed
+        arr[idx].editedAtEpochMs = nowMs
+        messagesByConvo[conversationId] = arr
+        return true
+    }
+
+    func pinMessage(conversationId: String, msg: ChatMessageItem) async -> PinActionOutcomeIOS {
+        let mid = msg.actionClientMessageId
+        guard let client = authClient,
+              !mid.hasPrefix("local_"),
+              let url = URL(string: "\(client.baseURLString)/v1/chats/\(conversationId)/messages/\(mid)/pin"),
+              let req = client.authorizedRequest(url: url, method: "POST") else {
+            return .failed("Pin unavailable")
+        }
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse else { return .failed("Pin failed") }
+            if http.statusCode == 409 {
+                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let pins = parsePinArray(json?["activePins"] as? [[String: Any]])
+                return .limitReached(pins)
+            }
+            guard (200...299).contains(http.statusCode) else { return .failed("Pin failed") }
+            struct Resp: Codable { let items: [PinnedMessageIOS] }
+            let items = (try? JSONDecoder().decode(Resp.self, from: data))?.items ?? []
+            if let idx = conversations.firstIndex(where: { $0.conversationId == conversationId }) {
+                conversations[idx].pinnedMessages = items
+                saveCachedConversations()
+            }
+            return .pinned(items)
+        } catch {
+            return .failed("Pin failed")
+        }
+    }
+
+    func unpinMessage(conversationId: String, clientMessageId: String) async -> Bool {
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/\(conversationId)/messages/\(clientMessageId)/pin"),
+              let req = client.authorizedRequest(url: url, method: "DELETE") else { return false }
+        do {
+            let (data, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+            struct Resp: Codable { let items: [PinnedMessageIOS] }
+            let items = (try? JSONDecoder().decode(Resp.self, from: data))?.items ?? []
+            if let idx = conversations.firstIndex(where: { $0.conversationId == conversationId }) {
+                conversations[idx].pinnedMessages = items
+                saveCachedConversations()
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func deleteForMe(conversationId: String, msg: ChatMessageItem) async {
+        let mid = msg.actionClientMessageId
+        messagesByConvo[conversationId]?.removeAll { $0.id == msg.id }
+        guard !mid.hasPrefix("local_"),
+              let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/\(conversationId)/messages/\(mid)/me"),
+              let req = client.authorizedRequest(url: url, method: "DELETE") else { return }
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    func unsendForEveryone(conversationId: String, msg: ChatMessageItem) async -> Bool {
+        let mid = msg.actionClientMessageId
+        if mid.hasPrefix("local_") {
+            triggerDisintegrateAndDelete(conversationId: conversationId, messageId: mid)
+            return true
+        }
+        guard let client = authClient,
+              let url = URL(string: "\(client.baseURLString)/v1/chats/\(conversationId)/messages/\(mid)"),
+              let req = client.authorizedRequest(url: url, method: "DELETE") else { return false }
+        do {
+            let (_, res) = try await URLSession.shared.data(for: req)
+            guard let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+            triggerDisintegrateAndDelete(conversationId: conversationId, messageId: mid)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func forwardMessage(_ source: ChatMessageItem, from conv: ChatConversationItem, to targets: [ChatConversationItem]) async -> Bool {
+        guard conv.effectivePrivacy.canForward, !source.isViewOnce, !targets.isEmpty else { return false }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let fwdMeta = ForwardedFromIOS(
+            userId: source.forwardedFrom?.userId ?? source.senderId,
+            displayName: source.forwardedFrom?.displayName ?? (source.isFromMe ? "You" : conv.effectiveDisplayName),
+            username: source.forwardedFrom?.username ?? (source.isFromMe ? "" : conv.peerUsername),
+            avatarUrl: source.forwardedFrom?.avatarUrl ?? (source.isFromMe ? nil : conv.visibleAvatarUrl)
+        )
+        for target in targets.prefix(10) {
+            let idem = UUID().uuidString
+            let copy = ChatMessageItem(
+                messageId: "local_\(idem)",
+                conversationId: target.conversationId,
+                senderId: ownerUserId,
+                isFromMe: true,
+                serverSeq: Int64.max / 2,
+                msgType: source.msgType,
+                bodyText: source.bodyText,
+                mediaUrl: source.mediaUrl,
+                voiceDurationMs: source.voiceDurationMs,
+                replySnippet: nil,
+                isViewOnce: false,
+                viewOnceConsumed: false,
+                timestampMs: nowMs,
+                status: .pending,
+                clientIdempotencyKey: idem,
+                forwardedFrom: fwdMeta
+            )
+            var arr = messagesByConvo[target.conversationId] ?? []
+            arr.append(copy)
+            messagesByConvo[target.conversationId] = arr
+            enqueueOfflineOutbox(copy, peerUserId: target.peerUserId)
+        }
+        return true
     }
 
     private func cacheKey() -> String { "telefam_chats_\(ownerUserId)" }

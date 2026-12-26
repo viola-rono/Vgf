@@ -38,7 +38,8 @@ data class ChatPrivacyRecord(
     val whoCanCopyMessage: String = "ANYONE",
     val onlineIndicators: String = "ANYONE",
     val lastSeen: String = "ANYONE",
-    val whoCanMessage: String = "ANYONE"
+    val whoCanMessage: String = "ANYONE",
+    val whoCanForward: String = "ANYONE"
 )
 
 data class EffectiveChatPrivacyRecord(
@@ -50,7 +51,8 @@ data class EffectiveChatPrivacyRecord(
     val canSaveMedia: Boolean,
     val canCopyMessage: Boolean,
     val showOnline: Boolean,
-    val showLastSeen: Boolean
+    val showLastSeen: Boolean,
+    val canForward: Boolean = true
 )
 
 object ChatPrivacyPolicyMath {
@@ -86,7 +88,8 @@ object ChatPrivacyPolicyMath {
                 canSaveMedia = false,
                 canCopyMessage = false,
                 showOnline = false,
-                showLastSeen = false
+                showLastSeen = false,
+                canForward = false
             )
         }
         return EffectiveChatPrivacyRecord(
@@ -98,7 +101,8 @@ object ChatPrivacyPolicyMath {
             canSaveMedia = viewer.whoCanSaveMedia == "ANYONE" && peer.whoCanSaveMedia == "ANYONE",
             canCopyMessage = viewer.whoCanCopyMessage == "ANYONE" && peer.whoCanCopyMessage == "ANYONE",
             showOnline = viewer.onlineIndicators == "ANYONE" && peer.onlineIndicators == "ANYONE",
-            showLastSeen = viewer.lastSeen == "ANYONE" && peer.lastSeen == "ANYONE"
+            showLastSeen = viewer.lastSeen == "ANYONE" && peer.lastSeen == "ANYONE",
+            canForward = peer.whoCanForward == "ANYONE"
         )
     }
 
@@ -137,7 +141,8 @@ data class ChatConversationSummaryRecord(
     val peerLastDeliveredAtEpochMs: Long = 0L,
     val effectivePrivacy: EffectiveChatPrivacyRecord = ChatPrivacyPolicyMath.computeEffective(
         ChatPrivacyRecord(), ChatPrivacyRecord(), false
-    )
+    ),
+    val pinnedMessages: List<PinnedMessageRecord> = emptyList()
 )
 
 data class ChatMessageEnvelopeRecord(
@@ -155,7 +160,11 @@ data class ChatMessageEnvelopeRecord(
     val isViewOnce: Boolean,
     val viewOnceConsumed: Boolean,
     val expiresAtEpochMs: Long?,
-    val serverTsEpochMs: Long
+    val serverTsEpochMs: Long,
+    val editedAtEpochMs: Long? = null,
+    val unsentAtEpochMs: Long? = null,
+    val forwardedFrom: ForwardedFromSummaryRecord? = null,
+    val reactions: List<MessageReactionRecord> = emptyList()
 )
 
 data class PinBackupRecord(
@@ -187,6 +196,7 @@ sealed interface SendMessageResult {
     ) : SendMessageResult
     data object Blocked : SendMessageResult
     data class MessagingRestricted(val reason: String) : SendMessageResult
+    data object ForwardRestricted : SendMessageResult
     data object InvalidRecipient : SendMessageResult
 }
 
@@ -381,7 +391,8 @@ class ChatDatabase(private val authDb: AuthDatabase) {
             """
             SELECT read_receipts, delivery_status, typing_indicators,
                    who_can_screenshot, who_can_share_chats, who_can_save_media,
-                   who_can_copy_message, online_indicators, last_seen, who_can_message
+                   who_can_copy_message, online_indicators, last_seen, who_can_message,
+                   who_can_forward
             FROM user_chat_privacy
             WHERE user_id = ?
             LIMIT 1
@@ -400,7 +411,8 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                     whoCanCopyMessage = rs.getString("who_can_copy_message"),
                     onlineIndicators = rs.getString("online_indicators"),
                     lastSeen = rs.getString("last_seen"),
-                    whoCanMessage = rs.getString("who_can_message")
+                    whoCanMessage = rs.getString("who_can_message"),
+                    whoCanForward = rs.getString("who_can_forward") ?: "ANYONE"
                 )
             }
         }
@@ -421,16 +433,18 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                 whoCanCopyMessage = ChatPrivacyPolicyMath.normalizeBinary(value.whoCanCopyMessage),
                 onlineIndicators = ChatPrivacyPolicyMath.normalizeBinary(value.onlineIndicators),
                 lastSeen = ChatPrivacyPolicyMath.normalizeBinary(value.lastSeen),
-                whoCanMessage = ChatPrivacyPolicyMath.normalizeWhoCanMessage(value.whoCanMessage)
+                whoCanMessage = ChatPrivacyPolicyMath.normalizeWhoCanMessage(value.whoCanMessage),
+                whoCanForward = ChatPrivacyPolicyMath.normalizeBinary(value.whoCanForward)
             )
             conn.prepareStatement(
                 """
                 INSERT INTO user_chat_privacy (
                     user_id, read_receipts, delivery_status, typing_indicators,
                     who_can_screenshot, who_can_share_chats, who_can_save_media,
-                    who_can_copy_message, online_indicators, last_seen, who_can_message, updated_at
+                    who_can_copy_message, online_indicators, last_seen, who_can_message,
+                    who_can_forward, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
                 ON CONFLICT (user_id) DO UPDATE SET
                     read_receipts = EXCLUDED.read_receipts,
                     delivery_status = EXCLUDED.delivery_status,
@@ -442,6 +456,7 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                     online_indicators = EXCLUDED.online_indicators,
                     last_seen = EXCLUDED.last_seen,
                     who_can_message = EXCLUDED.who_can_message,
+                    who_can_forward = EXCLUDED.who_can_forward,
                     updated_at = NOW()
                 """.trimIndent()
             ).use { stmt ->
@@ -456,6 +471,7 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                 stmt.setString(9, safe.onlineIndicators)
                 stmt.setString(10, safe.lastSeen)
                 stmt.setString(11, safe.whoCanMessage)
+                stmt.setString(12, safe.whoCanForward)
                 stmt.executeUpdate()
             }
             safe
@@ -583,6 +599,7 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                    COALESCE(pp.online_indicators, 'ANYONE') AS p_online,
                    COALESCE(pp.last_seen, 'ANYONE') AS p_last_seen,
                    COALESCE(pp.who_can_message, 'ANYONE') AS p_who_can_msg,
+                   COALESCE(pp.who_can_forward, 'ANYONE') AS p_who_can_forward,
                    EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id = ? AND b.blocked_id = u.id) AS blocked_by_viewer,
                    EXISTS (SELECT 1 FROM user_blocks b WHERE b.blocker_id = u.id AND b.blocked_id = ?) AS blocked_by_peer,
                    (
@@ -590,8 +607,15 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                        WHERE m.conversation_id = c.id
                          AND m.recipient_id = ?
                          AND m.recipient_device_id = ?
+                         AND m.unsent_at IS NULL
                          AND m.server_ts > COALESCE(s.last_read_ts, to_timestamp(0))
                          AND (m.expires_at IS NULL OR m.expires_at > NOW())
+                         AND NOT EXISTS (
+                             SELECT 1 FROM chat_message_deletions d
+                             WHERE d.conversation_id = m.conversation_id
+                               AND d.client_message_id = m.client_message_id
+                               AND d.user_id = ?
+                         )
                    ) AS unread_cnt,
                    lm.id AS last_msg_id,
                    lm.server_ts AS last_msg_ts,
@@ -608,11 +632,18 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                 SELECT id, server_ts, content_kind, is_view_once, sender_id
                 FROM chat_messages
                 WHERE conversation_id = c.id
+                  AND unsent_at IS NULL
                   AND (
                       (recipient_id = ? AND recipient_device_id = ?)
                       OR (sender_id = ? AND sender_device_id = ?)
                   )
                   AND (expires_at IS NULL OR expires_at > NOW())
+                  AND NOT EXISTS (
+                      SELECT 1 FROM chat_message_deletions d
+                      WHERE d.conversation_id = chat_messages.conversation_id
+                        AND d.client_message_id = chat_messages.client_message_id
+                        AND d.user_id = ?
+                  )
                 ORDER BY server_ts DESC
                 LIMIT 1
             ) lm ON TRUE
@@ -632,9 +663,11 @@ class ChatDatabase(private val authDb: AuthDatabase) {
             stmt.setObject(i++, viewerId)
             stmt.setObject(i++, viewerId)
             stmt.setObject(i++, viewerId)
+            stmt.setObject(i++, viewerId)
             stmt.setString(i++, deviceId)
             stmt.setObject(i++, viewerId)
             stmt.setString(i++, deviceId)
+            stmt.setObject(i++, viewerId)
             stmt.setObject(i++, viewerId)
             stmt.setObject(i++, viewerId)
             if (requestsOnly) {
@@ -658,16 +691,18 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                         whoCanCopyMessage = rs.getString("p_copy_msg"),
                         onlineIndicators = rs.getString("p_online"),
                         lastSeen = rs.getString("p_last_seen"),
-                        whoCanMessage = rs.getString("p_who_can_msg")
+                        whoCanMessage = rs.getString("p_who_can_msg"),
+                        whoCanForward = rs.getString("p_who_can_forward") ?: "ANYONE"
                     )
                     val effective = ChatPrivacyPolicyMath.computeEffective(
                         viewer = viewerPrivacy,
                         peer = peerPrivacy,
                         isBlocked = blockedViewer || blockedPeer
                     )
+                    val convUuid = rs.getObject("conv_id", UUID::class.java)
                     items.add(
                         ChatConversationSummaryRecord(
-                            conversationId = rs.getObject("conv_id", UUID::class.java),
+                            conversationId = convUuid,
                             peerUserId = rs.getObject("peer_id", UUID::class.java),
                             peerDisplayName = rs.getString("display_name").orEmpty(),
                             peerUsername = rs.getString("username").orEmpty(),
@@ -694,7 +729,8 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                             peerLastDeliveredAtEpochMs = if (effective.showDeliveryStatus) {
                                 rs.getTimestamp("peer_last_delivered_ts")?.toInstant()?.toEpochMilli() ?: 0L
                             } else 0L,
-                            effectivePrivacy = effective
+                            effectivePrivacy = effective,
+                            pinnedMessages = listPinnedMessagesTx(conn, convUuid)
                         )
                     )
                 }
@@ -868,7 +904,9 @@ class ChatDatabase(private val authDb: AuthDatabase) {
         val contentKind: String,
         val ciphertextB64: String,
         val replyToId: String?,
-        val isViewOnce: Boolean
+        val isViewOnce: Boolean,
+        val forwardedFromUserId: UUID? = null,
+        val forwardChainOriginUserId: UUID? = null
     )
 
     fun storeEnvelopes(
@@ -987,18 +1025,20 @@ class ChatDatabase(private val authDb: AuthDatabase) {
         val expiresAt = if (ttlSec > 0) Timestamp.from(Instant.now().plusSeconds(ttlSec.toLong())) else null
         val stored = mutableListOf<ChatMessageEnvelopeRecord>()
 
+        val forwardSummaryCache = mutableMapOf<UUID, ForwardedFromSummaryRecord?>()
         for (env in envelopes.take(16)) {
             val row = conn.prepareStatement(
                 """
                 INSERT INTO chat_messages (
                     conversation_id, client_message_id, sender_id, sender_device_id,
                     recipient_id, recipient_device_id, message_type, content_kind,
-                    ciphertext_b64, reply_to_id, is_view_once, expires_at
+                    ciphertext_b64, reply_to_id, is_view_once, expires_at,
+                    forwarded_from_user_id, forward_chain_origin_user_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (sender_id, recipient_device_id, client_message_id)
                 DO UPDATE SET client_message_id = EXCLUDED.client_message_id
-                RETURNING id, server_ts, expires_at, view_once_consumed_at
+                RETURNING id, server_ts, expires_at, view_once_consumed_at, edited_at, unsent_at
                 """.trimIndent()
             ).use { stmt ->
                 stmt.setObject(1, convId)
@@ -1013,8 +1053,13 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                 if (env.replyToId != null) stmt.setString(10, env.replyToId) else stmt.setNull(10, Types.VARCHAR)
                 stmt.setBoolean(11, env.isViewOnce)
                 if (expiresAt != null) stmt.setTimestamp(12, expiresAt) else stmt.setNull(12, Types.TIMESTAMP_WITH_TIMEZONE)
+                if (env.forwardedFromUserId != null) stmt.setObject(13, env.forwardedFromUserId) else stmt.setNull(13, Types.OTHER)
+                if (env.forwardChainOriginUserId != null) stmt.setObject(14, env.forwardChainOriginUserId) else stmt.setNull(14, Types.OTHER)
                 stmt.executeQuery().use { rs ->
                     rs.next()
+                    val fwdSummary = env.forwardedFromUserId?.let { fUid ->
+                        forwardSummaryCache.getOrPut(fUid) { getForwardedFromSummaryTx(conn, fUid) }
+                    }
                     ChatMessageEnvelopeRecord(
                         id = rs.getObject("id", UUID::class.java),
                         conversationId = convId,
@@ -1030,7 +1075,10 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                         isViewOnce = env.isViewOnce,
                         viewOnceConsumed = rs.getTimestamp("view_once_consumed_at") != null,
                         expiresAtEpochMs = rs.getTimestamp("expires_at")?.toInstant()?.toEpochMilli(),
-                        serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli()
+                        serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli(),
+                        editedAtEpochMs = rs.getTimestamp("edited_at")?.toInstant()?.toEpochMilli(),
+                        unsentAtEpochMs = rs.getTimestamp("unsent_at")?.toInstant()?.toEpochMilli(),
+                        forwardedFrom = fwdSummary
                     )
                 }
             }
@@ -1066,29 +1114,47 @@ class ChatDatabase(private val authDb: AuthDatabase) {
 
         val sql = if (beforeTs != null) {
             """
-            SELECT id, conversation_id, client_message_id, sender_id, sender_device_id,
-                   recipient_id, recipient_device_id, message_type, content_kind,
-                   ciphertext_b64, reply_to_id, is_view_once, view_once_consumed_at,
-                   expires_at, server_ts
-            FROM chat_messages
-            WHERE conversation_id = ?
-              AND recipient_id = ? AND recipient_device_id = ?
-              AND server_ts < ?
-              AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY server_ts DESC
+            SELECT m.id, m.conversation_id, m.client_message_id, m.sender_id, m.sender_device_id,
+                   m.recipient_id, m.recipient_device_id, m.message_type, m.content_kind,
+                   m.ciphertext_b64, m.reply_to_id, m.is_view_once, m.view_once_consumed_at,
+                   m.expires_at, m.server_ts, m.edited_at, m.unsent_at, m.forwarded_from_user_id,
+                   fu.display_name AS fwd_display_name, fu.username AS fwd_username, fu.avatar_key AS fwd_avatar_key
+            FROM chat_messages m
+            LEFT JOIN users fu ON fu.id = m.forwarded_from_user_id
+            WHERE m.conversation_id = ?
+              AND m.recipient_id = ? AND m.recipient_device_id = ?
+              AND m.server_ts < ?
+              AND m.unsent_at IS NULL
+              AND (m.expires_at IS NULL OR m.expires_at > NOW())
+              AND NOT EXISTS (
+                  SELECT 1 FROM chat_message_deletions d
+                  WHERE d.conversation_id = m.conversation_id
+                    AND d.client_message_id = m.client_message_id
+                    AND d.user_id = ?
+              )
+            ORDER BY m.server_ts DESC
             LIMIT ?
             """.trimIndent()
         } else {
             """
-            SELECT id, conversation_id, client_message_id, sender_id, sender_device_id,
-                   recipient_id, recipient_device_id, message_type, content_kind,
-                   ciphertext_b64, reply_to_id, is_view_once, view_once_consumed_at,
-                   expires_at, server_ts
-            FROM chat_messages
-            WHERE conversation_id = ?
-              AND recipient_id = ? AND recipient_device_id = ?
-              AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY server_ts DESC
+            SELECT m.id, m.conversation_id, m.client_message_id, m.sender_id, m.sender_device_id,
+                   m.recipient_id, m.recipient_device_id, m.message_type, m.content_kind,
+                   m.ciphertext_b64, m.reply_to_id, m.is_view_once, m.view_once_consumed_at,
+                   m.expires_at, m.server_ts, m.edited_at, m.unsent_at, m.forwarded_from_user_id,
+                   fu.display_name AS fwd_display_name, fu.username AS fwd_username, fu.avatar_key AS fwd_avatar_key
+            FROM chat_messages m
+            LEFT JOIN users fu ON fu.id = m.forwarded_from_user_id
+            WHERE m.conversation_id = ?
+              AND m.recipient_id = ? AND m.recipient_device_id = ?
+              AND m.unsent_at IS NULL
+              AND (m.expires_at IS NULL OR m.expires_at > NOW())
+              AND NOT EXISTS (
+                  SELECT 1 FROM chat_message_deletions d
+                  WHERE d.conversation_id = m.conversation_id
+                    AND d.client_message_id = m.client_message_id
+                    AND d.user_id = ?
+              )
+            ORDER BY m.server_ts DESC
             LIMIT ?
             """.trimIndent()
         }
@@ -1100,10 +1166,21 @@ class ChatDatabase(private val authDb: AuthDatabase) {
             stmt.setObject(idx++, userId)
             stmt.setString(idx++, deviceId)
             if (beforeTs != null) stmt.setTimestamp(idx++, beforeTs)
+            stmt.setObject(idx++, userId)
             stmt.setInt(idx, safeLimit)
             stmt.executeQuery().use { rs ->
                 while (rs.next()) {
                     val consumed = rs.getTimestamp("view_once_consumed_at") != null
+                    val unsentTs = rs.getTimestamp("unsent_at")?.toInstant()?.toEpochMilli()
+                    val fwdId = rs.getObject("forwarded_from_user_id") as? UUID
+                    val fwd = if (fwdId != null) {
+                        ForwardedFromSummaryRecord(
+                            userId = fwdId,
+                            displayName = rs.getString("fwd_display_name").orEmpty(),
+                            username = rs.getString("fwd_username").orEmpty(),
+                            avatarKey = rs.getString("fwd_avatar_key")
+                        )
+                    } else null
                     items.add(
                         ChatMessageEnvelopeRecord(
                             id = rs.getObject("id", UUID::class.java),
@@ -1115,18 +1192,23 @@ class ChatDatabase(private val authDb: AuthDatabase) {
                             recipientDeviceId = rs.getString("recipient_device_id"),
                             messageType = rs.getInt("message_type"),
                             contentKind = rs.getString("content_kind"),
-                            ciphertextB64 = if (consumed) "" else rs.getString("ciphertext_b64"),
+                            ciphertextB64 = if (consumed || unsentTs != null) "" else rs.getString("ciphertext_b64"),
                             replyToId = rs.getString("reply_to_id"),
                             isViewOnce = rs.getBoolean("is_view_once"),
                             viewOnceConsumed = consumed,
                             expiresAtEpochMs = rs.getTimestamp("expires_at")?.toInstant()?.toEpochMilli(),
-                            serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli()
+                            serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli(),
+                            editedAtEpochMs = rs.getTimestamp("edited_at")?.toInstant()?.toEpochMilli(),
+                            unsentAtEpochMs = unsentTs,
+                            forwardedFrom = fwd
                         )
                     )
                 }
             }
         }
-        items
+        if (items.isEmpty()) return@withUserRls items
+        val reactionsByMsg = loadReactionsMapTx(conn, conversationId, items.map { it.clientMessageId }.distinct())
+        items.map { it.copy(reactions = reactionsByMsg[it.clientMessageId].orEmpty()) }
     }
 
     fun getMessageEnvelope(
@@ -1482,4 +1564,569 @@ class ChatDatabase(private val authDb: AuthDatabase) {
             }
             record
         }
+
+    // ---- Message Actions: Reactions, Edits, 3-Pin Cap, Delete-for-Me, Unsend, Forwarding Privacy ----
+
+    private fun findConversationPeerTx(conn: Connection, userId: UUID, conversationId: UUID): UUID? =
+        conn.prepareStatement(
+            """
+            SELECT CASE WHEN user_a_id = ? THEN user_b_id ELSE user_a_id END AS peer_id
+            FROM chat_conversations
+            WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, userId)
+            stmt.setObject(2, conversationId)
+            stmt.setObject(3, userId)
+            stmt.setObject(4, userId)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getObject("peer_id", UUID::class.java) else null
+            }
+        }
+
+    private fun listPinnedMessagesTx(conn: Connection, conversationId: UUID): List<PinnedMessageRecord> =
+        conn.prepareStatement(
+            """
+            SELECT conversation_id, client_message_id, content_kind, pinned_by_user_id, pinned_at
+            FROM chat_pinned_messages
+            WHERE conversation_id = ?
+            ORDER BY pinned_at DESC
+            LIMIT 3
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.executeQuery().use { rs ->
+                val list = mutableListOf<PinnedMessageRecord>()
+                while (rs.next()) {
+                    list.add(
+                        PinnedMessageRecord(
+                            conversationId = rs.getObject("conversation_id", UUID::class.java),
+                            clientMessageId = rs.getString("client_message_id"),
+                            contentKind = rs.getString("content_kind").orEmpty(),
+                            pinnedByUserId = rs.getObject("pinned_by_user_id") as? UUID,
+                            pinnedAtEpochMs = rs.getTimestamp("pinned_at").toInstant().toEpochMilli()
+                        )
+                    )
+                }
+                list
+            }
+        }
+
+    private fun loadReactionsForMessageTx(
+        conn: Connection,
+        conversationId: UUID,
+        clientMessageId: String
+    ): List<MessageReactionRecord> = conn.prepareStatement(
+        """
+        SELECT user_id, emoji
+        FROM chat_message_reactions
+        WHERE conversation_id = ? AND client_message_id = ?
+        ORDER BY created_at ASC
+        """.trimIndent()
+    ).use { stmt ->
+        stmt.setObject(1, conversationId)
+        stmt.setString(2, clientMessageId)
+        stmt.executeQuery().use { rs ->
+            val list = mutableListOf<MessageReactionRecord>()
+            while (rs.next()) {
+                list.add(MessageReactionRecord(rs.getObject("user_id", UUID::class.java), rs.getString("emoji")))
+            }
+            list
+        }
+    }
+
+    private fun loadReactionsMapTx(
+        conn: Connection,
+        conversationId: UUID,
+        clientMessageIds: List<String>
+    ): Map<String, List<MessageReactionRecord>> {
+        if (clientMessageIds.isEmpty()) return emptyMap()
+        val placeholders = clientMessageIds.joinToString(",") { "?" }
+        val result = mutableMapOf<String, MutableList<MessageReactionRecord>>()
+        conn.prepareStatement(
+            """
+            SELECT client_message_id, user_id, emoji
+            FROM chat_message_reactions
+            WHERE conversation_id = ? AND client_message_id IN ($placeholders)
+            ORDER BY created_at ASC
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            clientMessageIds.forEachIndexed { idx, id -> stmt.setString(idx + 2, id) }
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val mid = rs.getString("client_message_id")
+                    result.getOrPut(mid) { mutableListOf() }
+                        .add(MessageReactionRecord(rs.getObject("user_id", UUID::class.java), rs.getString("emoji")))
+                }
+            }
+        }
+        return result
+    }
+
+    fun getForwardedFromSummaryTx(conn: Connection, userId: UUID): ForwardedFromSummaryRecord? =
+        conn.prepareStatement(
+            "SELECT id, display_name, username, avatar_key FROM users WHERE id = ? LIMIT 1"
+        ).use { stmt ->
+            stmt.setObject(1, userId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else ForwardedFromSummaryRecord(
+                    userId = rs.getObject("id", UUID::class.java),
+                    displayName = rs.getString("display_name").orEmpty(),
+                    username = rs.getString("username").orEmpty(),
+                    avatarKey = rs.getString("avatar_key")
+                )
+            }
+        }
+
+    fun toggleReaction(
+        userId: UUID,
+        conversationId: UUID,
+        clientMessageId: String,
+        emoji: String
+    ): ReactionToggleResult = withServiceTx { conn ->
+        val peerId = findConversationPeerTx(conn, userId, conversationId)
+            ?: return@withServiceTx ReactionToggleResult.NotFound
+
+        val msgExists = conn.prepareStatement(
+            """
+            SELECT 1 FROM chat_messages
+            WHERE conversation_id = ? AND client_message_id = ? AND unsent_at IS NULL
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.setString(2, clientMessageId)
+            stmt.executeQuery().use { it.next() }
+        }
+        if (!msgExists) return@withServiceTx ReactionToggleResult.NotFound
+
+        val deleted = conn.prepareStatement(
+            """
+            DELETE FROM chat_message_reactions
+            WHERE conversation_id = ? AND client_message_id = ? AND user_id = ? AND emoji = ?
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.setString(2, clientMessageId)
+            stmt.setObject(3, userId)
+            stmt.setString(4, emoji)
+            stmt.executeUpdate()
+        }
+
+        val active: Boolean
+        if (deleted > 0) {
+            active = false
+        } else {
+            conn.prepareStatement(
+                """
+                INSERT INTO chat_message_reactions (conversation_id, client_message_id, user_id, emoji)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (conversation_id, client_message_id, user_id, emoji) DO NOTHING
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.setObject(3, userId)
+                stmt.setString(4, emoji)
+                stmt.executeUpdate()
+            }
+            active = true
+        }
+        ReactionToggleResult.Updated(
+            peerUserId = peerId,
+            active = active,
+            emoji = emoji,
+            reactions = loadReactionsForMessageTx(conn, conversationId, clientMessageId)
+        )
+    }
+
+    fun editMessage(
+        actorId: UUID,
+        conversationId: UUID,
+        clientMessageId: String,
+        envelopes: List<OutgoingEnvelopeInput>
+    ): EditMessageResult = withServiceTx { conn ->
+        val peerId = findConversationPeerTx(conn, actorId, conversationId)
+            ?: return@withServiceTx EditMessageResult.NotFound
+
+        val ownership = conn.prepareStatement(
+            """
+            SELECT sender_id, unsent_at
+            FROM chat_messages
+            WHERE conversation_id = ? AND client_message_id = ?
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.setString(2, clientMessageId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else rs.getObject("sender_id", UUID::class.java) to (rs.getTimestamp("unsent_at") != null)
+            }
+        } ?: return@withServiceTx EditMessageResult.NotFound
+
+        if (!ChatMessageActionsPolicy.canEditOrUnsend(actorId, ownership.first, ownership.second)) {
+            return@withServiceTx EditMessageResult.Forbidden
+        }
+
+        val editedAt = Instant.now()
+        val editedTs = Timestamp.from(editedAt)
+        val updatedEnvelopes = mutableListOf<ChatMessageEnvelopeRecord>()
+
+        for (env in envelopes.take(16)) {
+            val row = conn.prepareStatement(
+                """
+                UPDATE chat_messages
+                SET ciphertext_b64 = ?, message_type = ?, edited_at = ?
+                WHERE conversation_id = ?
+                  AND client_message_id = ?
+                  AND sender_id = ?
+                  AND recipient_device_id = ?
+                  AND unsent_at IS NULL
+                RETURNING id, sender_device_id, recipient_id, recipient_device_id,
+                          content_kind, reply_to_id, is_view_once, view_once_consumed_at,
+                          expires_at, server_ts
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setString(1, env.ciphertextB64)
+                stmt.setInt(2, env.messageType)
+                stmt.setTimestamp(3, editedTs)
+                stmt.setObject(4, conversationId)
+                stmt.setString(5, clientMessageId)
+                stmt.setObject(6, actorId)
+                stmt.setString(7, env.recipientDeviceId)
+                stmt.executeQuery().use { rs ->
+                    if (!rs.next()) null
+                    else ChatMessageEnvelopeRecord(
+                        id = rs.getObject("id", UUID::class.java),
+                        conversationId = conversationId,
+                        clientMessageId = clientMessageId,
+                        senderId = actorId,
+                        senderDeviceId = rs.getString("sender_device_id"),
+                        recipientId = rs.getObject("recipient_id", UUID::class.java),
+                        recipientDeviceId = rs.getString("recipient_device_id"),
+                        messageType = env.messageType,
+                        contentKind = rs.getString("content_kind"),
+                        ciphertextB64 = env.ciphertextB64,
+                        replyToId = rs.getString("reply_to_id"),
+                        isViewOnce = rs.getBoolean("is_view_once"),
+                        viewOnceConsumed = rs.getTimestamp("view_once_consumed_at") != null,
+                        expiresAtEpochMs = rs.getTimestamp("expires_at")?.toInstant()?.toEpochMilli(),
+                        serverTsEpochMs = rs.getTimestamp("server_ts").toInstant().toEpochMilli(),
+                        editedAtEpochMs = editedAt.toEpochMilli()
+                    )
+                }
+            }
+            if (row != null) updatedEnvelopes.add(row)
+        }
+
+        // Ensure all copies of this message record the edited timestamp even for devices not in payload.
+        conn.prepareStatement(
+            "UPDATE chat_messages SET edited_at = ? WHERE conversation_id = ? AND client_message_id = ? AND sender_id = ? AND unsent_at IS NULL"
+        ).use { stmt ->
+            stmt.setTimestamp(1, editedTs)
+            stmt.setObject(2, conversationId)
+            stmt.setString(3, clientMessageId)
+            stmt.setObject(4, actorId)
+            stmt.executeUpdate()
+        }
+
+        EditMessageResult.Updated(
+            peerUserId = peerId,
+            conversationId = conversationId,
+            clientMessageId = clientMessageId,
+            editedAtEpochMs = editedAt.toEpochMilli(),
+            envelopes = updatedEnvelopes
+        )
+    }
+
+    fun listPinnedMessages(userId: UUID, conversationId: UUID): List<PinnedMessageRecord> =
+        withServiceTx { conn ->
+            if (findConversationPeerTx(conn, userId, conversationId) == null) return@withServiceTx emptyList()
+            listPinnedMessagesTx(conn, conversationId)
+        }
+
+    fun pinMessage(userId: UUID, conversationId: UUID, clientMessageId: String): PinMessageResult =
+        withServiceTx { conn ->
+            val peerId = conn.prepareStatement(
+                """
+                SELECT CASE WHEN user_a_id = ? THEN user_b_id ELSE user_a_id END AS peer_id
+                FROM chat_conversations
+                WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)
+                LIMIT 1
+                FOR UPDATE
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setObject(1, userId)
+                stmt.setObject(2, conversationId)
+                stmt.setObject(3, userId)
+                stmt.setObject(4, userId)
+                stmt.executeQuery().use { rs ->
+                    if (rs.next()) rs.getObject("peer_id", UUID::class.java) else null
+                }
+            } ?: return@withServiceTx PinMessageResult.NotFound
+
+            val contentKind = conn.prepareStatement(
+                """
+                SELECT content_kind, is_view_once
+                FROM chat_messages
+                WHERE conversation_id = ? AND client_message_id = ? AND unsent_at IS NULL
+                LIMIT 1
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.executeQuery().use { rs ->
+                    if (!rs.next()) null
+                    else if (rs.getBoolean("is_view_once")) "view_once_blocked"
+                    else rs.getString("content_kind").orEmpty()
+                }
+            } ?: return@withServiceTx PinMessageResult.NotFound
+            if (contentKind == "view_once_blocked") return@withServiceTx PinMessageResult.NotFound
+
+            val existingPins = listPinnedMessagesTx(conn, conversationId)
+            val alreadyPinned = existingPins.any { it.clientMessageId == clientMessageId }
+            if (!ChatMessageActionsPolicy.canPinWithCount(existingPins.size, alreadyPinned)) {
+                return@withServiceTx PinMessageResult.LimitReached(existingPins)
+            }
+
+            if (!alreadyPinned) {
+                conn.prepareStatement(
+                    """
+                    INSERT INTO chat_pinned_messages (conversation_id, client_message_id, content_kind, pinned_by_user_id)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (conversation_id, client_message_id) DO NOTHING
+                    """.trimIndent()
+                ).use { stmt ->
+                    stmt.setObject(1, conversationId)
+                    stmt.setString(2, clientMessageId)
+                    stmt.setString(3, contentKind)
+                    stmt.setObject(4, userId)
+                    stmt.executeUpdate()
+                }
+            }
+            PinMessageResult.Pinned(peerId, listPinnedMessagesTx(conn, conversationId))
+        }
+
+    fun unpinMessage(userId: UUID, conversationId: UUID, clientMessageId: String): UnpinMessageResult =
+        withServiceTx { conn ->
+            val peerId = findConversationPeerTx(conn, userId, conversationId)
+                ?: return@withServiceTx UnpinMessageResult.NotFound
+            conn.prepareStatement(
+                "DELETE FROM chat_pinned_messages WHERE conversation_id = ? AND client_message_id = ?"
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.executeUpdate()
+            }
+            UnpinMessageResult.Unpinned(peerId, listPinnedMessagesTx(conn, conversationId))
+        }
+
+    fun deleteMessageForMe(userId: UUID, conversationId: UUID, clientMessageId: String): Boolean =
+        withServiceTx { conn ->
+            if (findConversationPeerTx(conn, userId, conversationId) == null) return@withServiceTx false
+            conn.prepareStatement(
+                """
+                INSERT INTO chat_message_deletions (conversation_id, client_message_id, user_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT (conversation_id, client_message_id, user_id) DO NOTHING
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.setObject(3, userId)
+                stmt.executeUpdate()
+            }
+            true
+        }
+
+    fun unsendMessageForEveryone(
+        actorId: UUID,
+        conversationId: UUID,
+        clientMessageId: String
+    ): UnsendMessageResult = withServiceTx { conn ->
+        val peerId = conn.prepareStatement(
+            """
+            SELECT CASE WHEN user_a_id = ? THEN user_b_id ELSE user_a_id END AS peer_id
+            FROM chat_conversations
+            WHERE id = ? AND (user_a_id = ? OR user_b_id = ?)
+            LIMIT 1
+            FOR UPDATE
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, actorId)
+            stmt.setObject(2, conversationId)
+            stmt.setObject(3, actorId)
+            stmt.setObject(4, actorId)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getObject("peer_id", UUID::class.java) else null
+            }
+        } ?: return@withServiceTx UnsendMessageResult.NotFound
+
+        val meta = conn.prepareStatement(
+            """
+            SELECT sender_id, server_ts, unsent_at
+            FROM chat_messages
+            WHERE conversation_id = ? AND client_message_id = ?
+            ORDER BY server_ts DESC
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.setString(2, clientMessageId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else Triple(
+                    rs.getObject("sender_id", UUID::class.java),
+                    rs.getTimestamp("server_ts").toInstant().toEpochMilli(),
+                    rs.getTimestamp("unsent_at") != null
+                )
+            }
+        } ?: return@withServiceTx UnsendMessageResult.NotFound
+
+        if (meta.first != actorId) return@withServiceTx UnsendMessageResult.Forbidden
+
+        val wasAlreadyUnsent = meta.third
+        val msgServerTsMs = meta.second
+
+        val peerLastReadMs = conn.prepareStatement(
+            """
+            SELECT COALESCE(last_read_ts, to_timestamp(0)) AS last_read_ts
+            FROM chat_user_settings
+            WHERE user_id = ? AND conversation_id = ?
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, peerId)
+            stmt.setObject(2, conversationId)
+            stmt.executeQuery().use { rs ->
+                if (rs.next()) rs.getTimestamp("last_read_ts").toInstant().toEpochMilli() else 0L
+            }
+        }
+
+        // Compute unread count across recipient's most recent active device before marking unsent.
+        val recipientUnreadBefore = conn.prepareStatement(
+            """
+            SELECT COUNT(DISTINCT m.client_message_id) AS cnt
+            FROM chat_messages m
+            WHERE m.conversation_id = ?
+              AND m.recipient_id = ?
+              AND m.unsent_at IS NULL
+              AND m.server_ts > to_timestamp(? / 1000.0)
+              AND (m.expires_at IS NULL OR m.expires_at > NOW())
+              AND NOT EXISTS (
+                  SELECT 1 FROM chat_message_deletions d
+                  WHERE d.conversation_id = m.conversation_id
+                    AND d.client_message_id = m.client_message_id
+                    AND d.user_id = ?
+              )
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, conversationId)
+            stmt.setObject(2, peerId)
+            stmt.setLong(3, peerLastReadMs)
+            stmt.setObject(4, peerId)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getInt("cnt") else 0 }
+        }
+
+        val unsentAt = Instant.now()
+        if (!wasAlreadyUnsent) {
+            conn.prepareStatement(
+                """
+                UPDATE chat_messages
+                SET unsent_at = ?, ciphertext_b64 = ''
+                WHERE conversation_id = ? AND client_message_id = ? AND sender_id = ?
+                """.trimIndent()
+            ).use { stmt ->
+                stmt.setTimestamp(1, Timestamp.from(unsentAt))
+                stmt.setObject(2, conversationId)
+                stmt.setString(3, clientMessageId)
+                stmt.setObject(4, actorId)
+                stmt.executeUpdate()
+            }
+            conn.prepareStatement(
+                "DELETE FROM chat_pinned_messages WHERE conversation_id = ? AND client_message_id = ?"
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.executeUpdate()
+            }
+            conn.prepareStatement(
+                "DELETE FROM chat_message_reactions WHERE conversation_id = ? AND client_message_id = ?"
+            ).use { stmt ->
+                stmt.setObject(1, conversationId)
+                stmt.setString(2, clientMessageId)
+                stmt.executeUpdate()
+            }
+        }
+
+        val (unreadAfter, delta) = ChatMessageActionsPolicy.computeRecipientUnreadAfterUnsend(
+            currentRecipientUnreadCount = recipientUnreadBefore,
+            messageServerTsEpochMs = msgServerTsMs,
+            recipientLastReadTsEpochMs = peerLastReadMs,
+            wasAlreadyUnsent = wasAlreadyUnsent
+        )
+
+        UnsendMessageResult.Unsent(
+            peerUserId = peerId,
+            recipientUnreadCount = unreadAfter,
+            unreadCountDelta = delta,
+            unsentAtEpochMs = unsentAt.toEpochMilli(),
+            activePins = listPinnedMessagesTx(conn, conversationId)
+        )
+    }
+
+    /**
+     * Authoritatively verifies forwarding permission against both immediate sender and
+     * chain origin author privacy settings. Returns the verified (forwardedFromUserId, chainOriginUserId)
+     * pair, or null if blocked by privacy or missing membership.
+     */
+    fun authorizeForwardSource(
+        actorId: UUID,
+        sourceConversationId: UUID,
+        sourceClientMessageId: String
+    ): Pair<UUID, UUID>? = withServiceTx { conn ->
+        if (findConversationPeerTx(conn, actorId, sourceConversationId) == null) return@withServiceTx null
+        val row = conn.prepareStatement(
+            """
+            SELECT sender_id, forward_chain_origin_user_id, is_view_once, unsent_at
+            FROM chat_messages
+            WHERE conversation_id = ? AND client_message_id = ?
+            LIMIT 1
+            """.trimIndent()
+        ).use { stmt ->
+            stmt.setObject(1, sourceConversationId)
+            stmt.setString(2, sourceClientMessageId)
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) null
+                else arrayOf<Any?>(
+                    rs.getObject("sender_id", UUID::class.java),
+                    rs.getObject("forward_chain_origin_user_id") as? UUID,
+                    rs.getBoolean("is_view_once"),
+                    rs.getTimestamp("unsent_at") != null
+                )
+            }
+        } ?: return@withServiceTx null
+
+        val immediateSender = row[0] as UUID
+        val originAuthor = (row[1] as? UUID) ?: immediateSender
+        val isViewOnce = row[2] as Boolean
+        val isUnsent = row[3] as Boolean
+        if (isUnsent || isViewOnce) return@withServiceTx null
+
+        val senderPrivacy = readPrivacyTx(conn, immediateSender)
+        val originPrivacy = if (originAuthor == immediateSender) senderPrivacy else readPrivacyTx(conn, originAuthor)
+        if (!ChatMessageActionsPolicy.isForwardingAllowed(
+                originAuthorCanForward = originPrivacy.whoCanForward == "ANYONE",
+                immediateSenderCanForward = senderPrivacy.whoCanForward == "ANYONE",
+                isViewOnce = false
+            )
+        ) {
+            return@withServiceTx null
+        }
+        immediateSender to originAuthor
+    }
 }

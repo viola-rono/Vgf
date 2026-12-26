@@ -56,6 +56,12 @@ interface ChatConversationDao {
     @Query("UPDATE chat_conversations SET peerLastDeliveredAtEpochMs = MAX(peerLastDeliveredAtEpochMs, :deliveredUpToEpochMs) WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
     suspend fun updatePeerDeliveredTs(ownerUserId: String, conversationId: String, deliveredUpToEpochMs: Long)
 
+    @Query("UPDATE chat_conversations SET unreadCount = :unreadCount WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun setUnreadCount(ownerUserId: String, conversationId: String, unreadCount: Int)
+
+    @Query("UPDATE chat_conversations SET pinnedMessagesJson = :pinsJson WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
+    suspend fun updatePinnedMessages(ownerUserId: String, conversationId: String, pinsJson: String)
+
     @Query("DELETE FROM chat_conversations WHERE conversationId = :conversationId AND ownerUserId = :ownerUserId")
     suspend fun deleteById(ownerUserId: String, conversationId: String)
 
@@ -88,6 +94,18 @@ interface ChatMessageDao {
 
     @Query("UPDATE chat_messages SET viewOnceConsumed = 1, bodyText = '', mediaUrl = NULL, localMediaPath = NULL WHERE clientMessageId = :clientMessageId OR serverMessageId = :clientMessageId")
     suspend fun shredViewOnce(clientMessageId: String)
+
+    @Query("UPDATE chat_messages SET reactionsJson = :reactionsJson WHERE clientMessageId = :clientMessageId")
+    suspend fun updateReactions(clientMessageId: String, reactionsJson: String)
+
+    @Query("UPDATE chat_messages SET bodyText = :newText, editedAtEpochMs = :editedAtEpochMs WHERE clientMessageId = :clientMessageId")
+    suspend fun updateEditedText(clientMessageId: String, newText: String, editedAtEpochMs: Long)
+
+    @Query("UPDATE chat_messages SET editedAtEpochMs = :editedAtEpochMs WHERE clientMessageId = :clientMessageId")
+    suspend fun updateEditedTimestamp(clientMessageId: String, editedAtEpochMs: Long)
+
+    @Query("DELETE FROM chat_messages WHERE clientMessageId = :clientMessageId AND ownerUserId = :ownerUserId")
+    suspend fun deleteMessage(ownerUserId: String, clientMessageId: String)
 
     @Query("DELETE FROM chat_messages WHERE expiresAtEpochMs IS NOT NULL AND expiresAtEpochMs < :nowMs")
     suspend fun pruneExpired(nowMs: Long)
@@ -139,7 +157,7 @@ interface KlipdropCacheDao {
         ChatOutboxEntity::class,
         KlipdropCacheEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class TelefamChatDatabase : RoomDatabase() {
@@ -170,13 +188,26 @@ abstract class TelefamChatDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN canForward INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE chat_conversations ADD COLUMN pinnedMessagesJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN editedAtEpochMs INTEGER")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN unsentAtEpochMs INTEGER")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN forwardedFromUserId TEXT")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN forwardedFromName TEXT")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN forwardedFromAvatarUrl TEXT")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN reactionsJson TEXT NOT NULL DEFAULT '[]'")
+            }
+        }
+
         fun getInstance(context: Context): TelefamChatDatabase =
             instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
                     context.applicationContext,
                     TelefamChatDatabase::class.java,
                     "telefam_e2ee_chats.db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { instance = it }

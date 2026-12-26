@@ -7,10 +7,19 @@ struct ChatRoomView: View {
     let conversation: ChatConversationItem
     let onBack: () -> Void
     let onOpenPeerProfile: () -> Void
+    var onOpenForwardedProfile: ((String, String, String?) -> Void)? = nil
 
     @AppStorage("telefam_chat_theme") private var chatThemeRaw: String = TelefamChatTheme.classic.rawValue
     @Environment(\.colorScheme) private var colorScheme
     @State private var inputText = ""
+    @State private var replyTarget: ChatMessageItem?
+    @State private var editTarget: ChatMessageItem?
+    @State private var activeContextMessage: ChatMessageItem?
+    @State private var forwardSourceMessage: ChatMessageItem?
+    @State private var showPinnedSheet = false
+    @State private var pinLimitPendingMessage: ChatMessageItem?
+    @State private var pinLimitActivePins: [PinnedMessageIOS] = []
+    @State private var activePinIndex = 0
     @State private var showGifPicker = false
     @State private var greetingSticker: KlipdropItemDTO?
     @State private var isScreenCaptured = UIScreen.main.isCaptured
@@ -128,6 +137,24 @@ struct ChatRoomView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
 
+                // Pinned messages banner (max 3 stepped indicator bars)
+                if !liveConversation.pinnedMessages.isEmpty {
+                    let msgMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.actionClientMessageId, $0) })
+                    PinnedMessagesBannerIOS(
+                        pins: liveConversation.pinnedMessages,
+                        messagesById: msgMap,
+                        activeIndex: activePinIndex,
+                        accentColor: themePalette.accent,
+                        onTapBanner: { _ in
+                            if liveConversation.pinnedMessages.count > 1 {
+                                activePinIndex = (activePinIndex + 1) % liveConversation.pinnedMessages.count
+                            }
+                        },
+                        onOpenList: { showPinnedSheet = true }
+                    )
+                    .frame(maxWidth: 840)
+                }
+
                 // Empty starter card OR scroll-reactive gradient messages
                 if messages.isEmpty {
                     Spacer()
@@ -201,6 +228,57 @@ struct ChatRoomView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                 } else {
+                    if let rt = replyTarget {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrowshape.turn.up.left.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(themePalette.accent)
+                            Text(rt.bodyText.isEmpty ? rt.msgType.rawValue.uppercased() : rt.bodyText)
+                                .font(.inter(12, weight: .regular))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button { replyTarget = nil } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 36, height: 36)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 2)
+                        .frame(maxWidth: 840)
+                    }
+
+                    if let et = editTarget {
+                        HStack(spacing: 8) {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(themePalette.accent)
+                            Text(et.bodyText)
+                                .font(.inter(12, weight: .regular))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                editTarget = nil
+                                inputText = ""
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 36, height: 36)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 2)
+                        .frame(maxWidth: 840)
+                    }
+
                     HStack(spacing: 8) {
                         HStack(spacing: 8) {
                             Button { showGifPicker = true } label: {
@@ -228,21 +306,35 @@ struct ChatRoomView: View {
                         .clipShape(Capsule())
 
                         Button {
-                            if !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                let text = inputText
+                            let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
                                 inputText = ""
-                                Task {
-                                    await store.sendText(
-                                        conversationId: conversation.conversationId,
-                                        peerUserId: conversation.peerUserId,
-                                        text: text
-                                    )
+                                if let editing = editTarget {
+                                    editTarget = nil
+                                    Task {
+                                        _ = await store.editMessage(
+                                            conversationId: conversation.conversationId,
+                                            msg: editing,
+                                            newText: trimmed
+                                        )
+                                    }
+                                } else {
+                                    let snippet = replyTarget?.bodyText
+                                    replyTarget = nil
+                                    Task {
+                                        await store.sendText(
+                                            conversationId: conversation.conversationId,
+                                            peerUserId: conversation.peerUserId,
+                                            text: trimmed,
+                                            replySnippet: snippet
+                                        )
+                                    }
                                 }
                             } else {
                                 showToast("Hold mic to record")
                             }
                         } label: {
-                            Image(systemName: inputText.isEmpty ? "mic.fill" : "paperplane.fill")
+                            Image(systemName: inputText.isEmpty ? "mic.fill" : (editTarget != nil ? "checkmark" : "paperplane.fill"))
                                 .font(.system(size: 18, weight: .semibold))
                                 .foregroundColor(.white)
                                 .frame(width: 48, height: 48)
@@ -267,6 +359,74 @@ struct ChatRoomView: View {
                             Text("Protected Chat").font(.inter(18, weight: .semibold))
                         }
                     )
+            }
+
+            if let target = activeContextMessage {
+                let isPinned = liveConversation.pinnedMessages.contains { $0.clientMessageId == target.actionClientMessageId }
+                let actions = MessageActionPolicyIOS.resolveActions(
+                    msg: target,
+                    canCopyMessage: liveConversation.effectivePrivacy.canCopyMessage,
+                    canForwardMessage: liveConversation.effectivePrivacy.canForward,
+                    isPinned: isPinned
+                )
+                let selectedSet = Set(target.reactions.filter { $0.userId == store.currentOwnerUserId }.map { $0.emoji })
+                MessageContextMenuOverlayIOS(
+                    actions: actions,
+                    selectedEmojisByViewer: selectedSet,
+                    onReact: { emoji in
+                        Task { await store.toggleReaction(conversationId: conversation.conversationId, msg: target, emoji: emoji) }
+                    },
+                    onReply: {
+                        editTarget = nil
+                        replyTarget = target
+                    },
+                    onCopy: {
+                        if liveConversation.effectivePrivacy.canCopyMessage && !target.bodyText.isEmpty {
+                            UIPasteboard.general.string = target.bodyText
+                            showToast("Copied")
+                        }
+                    },
+                    onForward: {
+                        if liveConversation.effectivePrivacy.canForward && !target.isViewOnce {
+                            forwardSourceMessage = target
+                        }
+                    },
+                    onTogglePin: {
+                        Task {
+                            if isPinned {
+                                _ = await store.unpinMessage(conversationId: conversation.conversationId, clientMessageId: target.actionClientMessageId)
+                            } else {
+                                let res = await store.pinMessage(conversationId: conversation.conversationId, msg: target)
+                                switch res {
+                                case .pinned:
+                                    showToast("Pinned")
+                                case .limitReached(let activePins):
+                                    pinLimitPendingMessage = target
+                                    pinLimitActivePins = activePins
+                                case .failed(let msg):
+                                    showToast(msg)
+                                }
+                            }
+                        }
+                    },
+                    onEdit: {
+                        replyTarget = nil
+                        editTarget = target
+                        inputText = target.bodyText
+                    },
+                    onDeleteForMe: {
+                        Task { await store.deleteForMe(conversationId: conversation.conversationId, msg: target) }
+                    },
+                    onDeleteForEveryone: {
+                        Task {
+                            let ok = await store.unsendForEveryone(conversationId: conversation.conversationId, msg: target)
+                            if !ok { showToast("Unsend failed") }
+                        }
+                    },
+                    onDismiss: { activeContextMessage = nil }
+                )
+                .transition(.opacity)
+                .zIndex(30)
             }
         }
         .overlay(alignment: .bottom) {
@@ -316,106 +476,190 @@ struct ChatRoomView: View {
                 ActivityShareSheet(items: [text])
             }
         }
+        .sheet(isPresented: Binding(
+            get: { forwardSourceMessage != nil },
+            set: { if !$0 { forwardSourceMessage = nil } }
+        )) {
+            if let src = forwardSourceMessage {
+                ForwardPickerSheetIOS(conversations: store.conversations) { targets in
+                    Task {
+                        let ok = await store.forwardMessage(src, from: liveConversation, to: targets)
+                        showToast(ok ? "Forwarded" : "Forward blocked")
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showPinnedSheet) {
+            let msgMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.actionClientMessageId, $0) })
+            PinnedMessagesSheetIOS(
+                pins: liveConversation.pinnedMessages,
+                messagesById: msgMap,
+                onJump: { _ in },
+                onUnpin: { pinId in
+                    Task { _ = await store.unpinMessage(conversationId: conversation.conversationId, clientMessageId: pinId) }
+                }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { pinLimitPendingMessage != nil },
+            set: { if !$0 { pinLimitPendingMessage = nil } }
+        )) {
+            if let pending = pinLimitPendingMessage {
+                let msgMap = Dictionary(uniqueKeysWithValues: messages.map { ($0.actionClientMessageId, $0) })
+                PinLimitReplaceSheetIOS(
+                    activePins: pinLimitActivePins,
+                    messagesById: msgMap,
+                    onUnpinAndReplace: { unpinId in
+                        Task {
+                            let ok = await store.unpinMessage(conversationId: conversation.conversationId, clientMessageId: unpinId)
+                            if ok {
+                                _ = await store.pinMessage(conversationId: conversation.conversationId, msg: pending)
+                                showToast("Pinned")
+                            }
+                        }
+                    }
+                )
+            }
+        }
     }
 
     private func bubbleView(_ msg: ChatMessageItem, ratio: CGFloat) -> some View {
         let colorTop = themePalette.scrollColor(ratio)
         let colorBottom = themePalette.scrollColor(min(1, ratio + 0.14))
-        return HStack {
-            if msg.isFromMe { Spacer(minLength: 56) }
-            VStack(alignment: .trailing, spacing: 2) {
-                if let urlStr = msg.mediaUrl, let url = URL(string: urlStr), msg.msgType != .text {
-                    AsyncImage(url: url) { img in
-                        img.resizable().scaledToFit()
-                    } placeholder: {
-                        RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.2)).frame(width: 140, height: 120)
-                    }
-                    .frame(maxWidth: 190, maxHeight: 150)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                } else {
-                    Text(msg.bodyText)
-                        .font(.inter(15, weight: .regular))
-                        .foregroundColor(msg.isFromMe ? .white : themePalette.incomingText)
-                }
-                if msg.isFromMe {
-                    if msg.status == .failed {
-                        Button {
-                            Task {
-                                await store.retryMessage(
-                                    conversationId: conversation.conversationId,
-                                    peerUserId: conversation.peerUserId,
-                                    messageId: msg.messageId
-                                )
+        let isDisintegrating = store.disintegratingMessageIds.contains(msg.actionClientMessageId) ||
+            store.disintegratingMessageIds.contains(msg.messageId)
+        return DisintegratingMessageViewIOS(
+            messageKey: msg.actionClientMessageId,
+            msgType: msg.msgType,
+            baseColor: msg.isFromMe ? themePalette.accent : themePalette.incomingSurface,
+            isDisintegrating: isDisintegrating
+        ) {
+            HStack {
+                if msg.isFromMe { Spacer(minLength: 56) }
+                VStack(alignment: msg.isFromMe ? .trailing : .leading, spacing: 3) {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if let fwd = msg.forwardedFrom {
+                            Button {
+                                onOpenForwardedProfile?(fwd.userId, fwd.displayName, fwd.avatarUrl)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrowshape.turn.up.right.fill")
+                                        .font(.system(size: 10))
+                                    Text("Forwarded from")
+                                        .font(.inter(10.5, weight: .regular))
+                                    if let urlStr = fwd.avatarUrl, let url = URL(string: urlStr) {
+                                        AsyncImage(url: url) { img in
+                                            img.resizable().scaledToFill()
+                                        } placeholder: {
+                                            Circle().fill(Color.white.opacity(0.25))
+                                        }
+                                        .frame(width: 15, height: 15)
+                                        .clipShape(Circle())
+                                    } else {
+                                        Circle()
+                                            .fill(Color.white.opacity(0.25))
+                                            .frame(width: 15, height: 15)
+                                            .overlay(Text(String(fwd.displayName.prefix(1)).uppercased()).font(.inter(8, weight: .bold)))
+                                    }
+                                    Text(fwd.displayName)
+                                        .font(.inter(10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(msg.isFromMe ? .white.opacity(0.9) : themePalette.incomingText.opacity(0.85))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "exclamationmark.circle.fill")
-                                Image(systemName: "arrow.clockwise")
+                            .buttonStyle(.plain)
+                        }
+
+                        if let urlStr = msg.mediaUrl, let url = URL(string: urlStr), msg.msgType != .text {
+                            AsyncImage(url: url) { img in
+                                img.resizable().scaledToFit()
+                            } placeholder: {
+                                RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.2)).frame(width: 140, height: 120)
                             }
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(minWidth: 44, minHeight: 28, alignment: .trailing)
-                            .contentShape(Rectangle())
+                            .frame(maxWidth: 190, maxHeight: 150)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        } else {
+                            Text(msg.bodyText)
+                                .font(.inter(15, weight: .regular))
+                                .foregroundColor(msg.isFromMe ? .white : themePalette.incomingText)
                         }
-                        .accessibilityLabel("Retry")
-                    } else {
-                        let tick = ChatPrivacyIOSHelpers.resolveTickState(
-                            status: msg.status,
-                            timestampMs: msg.timestampMs,
-                            peerLastReadAtMs: liveConversation.peerLastReadAtEpochMs,
-                            peerLastDeliveredAtMs: liveConversation.peerLastDeliveredAtEpochMs,
-                            showReadReceipts: liveConversation.effectivePrivacy.showReadReceipts,
-                            showDeliveryStatus: liveConversation.effectivePrivacy.showDeliveryStatus
-                        )
-                        MessageTickView(state: tick, lightOnBubble: true)
-                    }
-                }
-            }
-            .padding(.horizontal, msg.msgType == .sticker ? 4 : 12)
-            .padding(.vertical, msg.msgType == .sticker ? 4 : 8)
-            .background(
-                Group {
-                    if msg.msgType == .sticker {
-                        Color.clear
-                    } else if msg.isFromMe {
-                        LinearGradient(colors: [colorTop, colorBottom], startPoint: .top, endPoint: .bottom)
-                    } else {
-                        themePalette.incomingSurface
-                    }
-                }
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 18))
-            .contextMenu {
-                if liveConversation.effectivePrivacy.canCopyMessage && !msg.bodyText.isEmpty {
-                    Button {
-                        UIPasteboard.general.string = msg.bodyText
-                        showToast("Copied")
-                    } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                    }
-                }
-                if liveConversation.effectivePrivacy.canShareChats {
-                    let payload = msg.bodyText.isEmpty ? (msg.mediaUrl ?? "") : msg.bodyText
-                    if !payload.isEmpty {
-                        Button {
-                            shareTextItem = payload
-                        } label: {
-                            Label("Share", systemImage: "square.and.arrow.up")
+
+                        HStack(spacing: 4) {
+                            if msg.editedAtEpochMs != nil {
+                                Text("edited")
+                                    .font(.inter(10, weight: .regular))
+                                    .foregroundColor(msg.isFromMe ? .white.opacity(0.75) : .secondary)
+                            }
+                            if msg.isFromMe {
+                                if msg.status == .failed {
+                                    Button {
+                                        Task {
+                                            await store.retryMessage(
+                                                conversationId: conversation.conversationId,
+                                                peerUserId: conversation.peerUserId,
+                                                messageId: msg.messageId
+                                            )
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "exclamationmark.circle.fill")
+                                            Image(systemName: "arrow.clockwise")
+                                        }
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .frame(minWidth: 44, minHeight: 28, alignment: .trailing)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .accessibilityLabel("Retry")
+                                } else {
+                                    let tick = ChatPrivacyIOSHelpers.resolveTickState(
+                                        status: msg.status,
+                                        timestampMs: msg.timestampMs,
+                                        peerLastReadAtMs: liveConversation.peerLastReadAtEpochMs,
+                                        peerLastDeliveredAtMs: liveConversation.peerLastDeliveredAtEpochMs,
+                                        showReadReceipts: liveConversation.effectivePrivacy.showReadReceipts,
+                                        showDeliveryStatus: liveConversation.effectivePrivacy.showDeliveryStatus
+                                    )
+                                    MessageTickView(state: tick, lightOnBubble: true)
+                                }
+                            }
                         }
                     }
-                }
-                if liveConversation.effectivePrivacy.canSaveMedia,
-                   !msg.isViewOnce,
-                   let urlStr = msg.mediaUrl,
-                   KlipdropClient.isSafeKlipyMediaURL(urlStr) {
-                    Button {
-                        saveMedia(urlString: urlStr)
-                    } label: {
-                        Label("Save media", systemImage: "square.and.arrow.down")
+                    .padding(.horizontal, msg.msgType == .sticker ? 4 : 12)
+                    .padding(.vertical, msg.msgType == .sticker ? 4 : 8)
+                    .background(
+                        Group {
+                            if msg.msgType == .sticker {
+                                Color.clear
+                            } else if msg.isFromMe {
+                                LinearGradient(colors: [colorTop, colorBottom], startPoint: .top, endPoint: .bottom)
+                            } else {
+                                themePalette.incomingSurface
+                            }
+                        }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .onLongPressGesture(minimumDuration: 0.35) {
+                        let generator = UIImpactFeedbackGenerator(style: .medium)
+                        generator.impactOccurred()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            activeContextMessage = msg
+                        }
+                    }
+
+                    if !msg.reactions.isEmpty {
+                        MessageReactionsRowIOS(
+                            reactions: msg.reactions,
+                            ownerUserId: store.currentOwnerUserId,
+                            accentColor: themePalette.accent
+                        ) { emoji in
+                            Task { await store.toggleReaction(conversationId: conversation.conversationId, msg: msg, emoji: emoji) }
+                        }
                     }
                 }
+                if !msg.isFromMe { Spacer(minLength: 56) }
             }
-            if !msg.isFromMe { Spacer(minLength: 56) }
         }
     }
 

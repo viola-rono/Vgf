@@ -193,6 +193,7 @@ data class TelefamUiState(
     val conversations: List<ChatConversationEntity> = emptyList(),
     val activeConversationId: String? = null,
     val activeChatMessages: List<ChatMessageEntity> = emptyList(),
+    val disintegratingMessageIds: Set<String> = emptySet(),
     val typingPeerIds: Set<String> = emptySet(),
     val totalChatUnread: Int = 0,
     val chatsTabBadgeCleared: Boolean = false,
@@ -761,6 +762,11 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                     _uiState.update { it.copy(typingPeerIds = ids) }
                 }
             }
+            viewModelScope.launch {
+                chatRepository.disintegratingMessageIds.collect { ids ->
+                    _uiState.update { it.copy(disintegratingMessageIds = ids) }
+                }
+            }
         }
         chatRepository.wsClient.start()
     }
@@ -1181,6 +1187,114 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
 
     fun consumeViewOnce(msg: ChatMessageEntity) {
         viewModelScope.launch { chatRepository.consumeViewOnceMessage(msg) }
+    }
+
+    fun reactToChatMessage(msg: ChatMessageEntity, emoji: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.toggleReaction(ownerId, msg.conversationId, msg.clientMessageId, emoji)
+                .onFailure { showTransientMessage("Reaction failed") }
+        }
+    }
+
+    fun editChatMessage(msg: ChatMessageEntity, newText: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        val conv = _uiState.value.conversations.firstOrNull { it.conversationId == msg.conversationId } ?: return
+        viewModelScope.launch {
+            chatRepository.editMessage(ownerId, conv, msg, newText)
+                .onFailure { showTransientMessage("Edit failed") }
+        }
+    }
+
+    fun pinChatMessage(
+        msg: ChatMessageEntity,
+        onLimitReached: (List<com.telefam.forrum.data.chat.PinnedMessageSummary>) -> Unit
+    ) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            when (val res = chatRepository.pinMessage(ownerId, msg.conversationId, msg.clientMessageId)) {
+                is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.Pinned -> {
+                    showTransientMessage("Pinned")
+                }
+                is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.LimitReached -> {
+                    onLimitReached(res.activePins)
+                }
+                is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.Failed -> {
+                    showTransientMessage(res.message)
+                }
+            }
+        }
+    }
+
+    fun unpinChatMessage(conversationId: String, clientMessageId: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.unpinMessage(ownerId, conversationId, clientMessageId)
+                .onFailure { showTransientMessage("Unpin failed") }
+        }
+    }
+
+    fun replacePinnedChatMessage(conversationId: String, unpinMessageId: String, pinMessageId: String) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.unpinMessage(ownerId, conversationId, unpinMessageId)
+                .onSuccess {
+                    when (val res = chatRepository.pinMessage(ownerId, conversationId, pinMessageId)) {
+                        is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.Pinned -> {
+                            showTransientMessage("Pinned")
+                        }
+                        is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.Failed -> {
+                            showTransientMessage(res.message)
+                        }
+                        is com.telefam.forrum.data.chat.ChatRepository.PinActionOutcome.LimitReached -> {
+                            showTransientMessage("Unpin one first")
+                        }
+                    }
+                }
+                .onFailure { showTransientMessage("Unpin failed") }
+        }
+    }
+
+    fun deleteChatMessageForMe(msg: ChatMessageEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.deleteMessageForMe(ownerId, msg.conversationId, msg.clientMessageId)
+        }
+    }
+
+    fun unsendChatMessageForEveryone(msg: ChatMessageEntity) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.unsendMessageForEveryone(ownerId, msg.conversationId, msg.clientMessageId)
+                .onFailure { showTransientMessage("Unsend failed") }
+        }
+    }
+
+    fun forwardChatMessage(msg: ChatMessageEntity, targets: List<ChatConversationEntity>) {
+        val ownerId = sessionStore.currentSession()?.userId ?: return
+        viewModelScope.launch {
+            chatRepository.forwardMessageToConversations(ownerId, msg, targets)
+                .onSuccess { count ->
+                    showTransientMessage(if (count > 1) "Forwarded to $count" else "Forwarded")
+                }
+                .onFailure { err ->
+                    showTransientMessage(err.message ?: "Forward blocked")
+                }
+        }
+    }
+
+    fun openForwardedSenderProfile(userId: String, displayName: String, avatarUrl: String?) {
+        if (userId.isBlank()) return
+        closeChatRoom()
+        openUserProfile(
+            ContactUser(
+                userId = userId,
+                displayName = displayName,
+                username = "",
+                avatarUrl = avatarUrl,
+                nickname = null
+            )
+        )
     }
 
     fun setShowChatsSettings(show: Boolean) { _uiState.update { it.copy(showChatsSettings = show) } }
@@ -3252,6 +3366,48 @@ class TelefamViewModel(application: Application) : AndroidViewModel(application)
                 is ProfileSaveResult.Error -> _uiState.update {
                     it.copy(isSavingProfile = false, profileApiError = saveRes.kind)
                 }
+            }
+        }
+    }
+
+    val postApi: com.telefam.forrum.data.posts.TelefamPostApi
+        get() = apiClient.postApi
+
+    fun resolvePostDuplicate(postId: String, action: String, appealReason: String) {
+        viewModelScope.launch {
+            val res = runCatching {
+                apiClient.postApi.resolveDuplicate(
+                    postId,
+                    com.telefam.forrum.data.posts.ResolveDuplicateRequest(action = action, appealReason = appealReason)
+                )
+            }
+            res.onSuccess { updated ->
+                when (updated.publishState) {
+                    "REMOVED" -> {
+                        com.telefam.forrum.data.posts.PostUploadTracker.reset()
+                        showTransientMessage("Post removed")
+                    }
+                    else -> {
+                        com.telefam.forrum.data.posts.PostUploadTracker.update(
+                            com.telefam.forrum.data.posts.PostUploadTracker.state.value.copy(
+                                isActive = false,
+                                overallProgress = 1f,
+                                uploadDone = true,
+                                processingDone = true,
+                                publishingDone = true,
+                                publishingSubtitle = "Posted",
+                                chipLabel = "Posted",
+                                publishState = "PUBLISHED",
+                                duplicateMatch = null
+                            )
+                        )
+                        showTransientMessage(
+                            if (action == "APPEAL") "Appeal submitted" else "Posted with attribution"
+                        )
+                    }
+                }
+            }.onFailure {
+                showTransientMessage("Could not update post")
             }
         }
     }

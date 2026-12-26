@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -171,6 +172,15 @@ fun HomeScreen(
     onFetchChatSafetyNumber: (suspend () -> SafetyNumberInfo)? = null,
     onConsumeViewOnce: (ChatMessageEntity) -> Unit = {},
     onRetryChatMessage: (ChatMessageEntity) -> Unit = {},
+    onReactChatMessage: (ChatMessageEntity, String) -> Unit = { _, _ -> },
+    onEditChatMessage: (ChatMessageEntity, String) -> Unit = { _, _ -> },
+    onPinChatMessage: (ChatMessageEntity, (List<com.telefam.forrum.data.chat.PinnedMessageSummary>) -> Unit) -> Unit = { _, _ -> },
+    onUnpinChatMessage: (String, String) -> Unit = { _, _ -> },
+    onReplacePinnedChatMessage: (String, String, String) -> Unit = { _, _, _ -> },
+    onDeleteChatMessageForMe: (ChatMessageEntity) -> Unit = {},
+    onUnsendChatMessageForEveryone: (ChatMessageEntity) -> Unit = {},
+    onForwardChatMessage: (ChatMessageEntity, List<ChatConversationEntity>) -> Unit = { _, _ -> },
+    onOpenForwardedSenderProfile: (String, String, String?) -> Unit = { _, _, _ -> },
     onSetShowChatsSettings: (Boolean) -> Unit = {},
     onSetShowChatPrivacy: (Boolean) -> Unit = {},
     onSetShowMessageRequests: (Boolean) -> Unit = {},
@@ -213,6 +223,8 @@ fun HomeScreen(
     ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onReplyToStoryInInbox: (com.telefam.forrum.data.stories.StoryGroupModel, String, String) -> Unit = { _, _, _ -> },
     onBlockStoryUser: (String) -> Unit = {},
+    postApi: com.telefam.forrum.data.posts.TelefamPostApi? = null,
+    onResolvePostDuplicate: (String, String, String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -244,12 +256,15 @@ fun HomeScreen(
     val headerCircleFill = if (isDark) Color(0xFF121216) else Color(0xFFF3F3F6)
     val headerCircleBorder = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.09f)
     var moderationModalGroup by remember { mutableStateOf<com.telefam.forrum.data.stories.StoryGroupModel?>(null) }
+    var showPostUploadProgress by remember { mutableStateOf(false) }
+    val postUploadState by com.telefam.forrum.data.posts.PostUploadTracker.state.collectAsState()
 
     // Back handling: close top-bar view first, then return to Home tab.
     BackHandler(enabled = uiState.headerDestination != null || uiState.selectedTab != MainTab.HOME) {
         if (uiState.headerDestination != null) {
             onCloseHeaderDestination()
         } else {
+            showPostUploadProgress = false
             onSelectTab(MainTab.HOME)
         }
     }
@@ -260,10 +275,11 @@ fun HomeScreen(
             .background(screenBg)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar: hidden on Owner Profile and Chats tabs for clean edge-to-edge layout
+            // Top bar: hidden on Owner Profile, Chats, and full-screen Create Post / Upload Progress
             val isOwnerProfileActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.PROFILE
             val isChatsTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.CHATS
-            if (!isOwnerProfileActive && !isChatsTabActive) {
+            val isPostTabActive = uiState.headerDestination == null && uiState.selectedTab == MainTab.POST
+            if (!isOwnerProfileActive && !isChatsTabActive && !isPostTabActive) {
                 if (uiState.headerDestination == null) {
                     MainTopBar(
                         isDark = isDark,
@@ -286,7 +302,7 @@ fun HomeScreen(
                 HorizontalDivider(thickness = 1.dp, color = dividerColor)
             }
 
-            if (!uiState.isOnline && !isOwnerProfileActive) {
+            if (!uiState.isOnline && !isOwnerProfileActive && !isPostTabActive) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -358,6 +374,36 @@ fun HomeScreen(
                         onComingSoon = { onShowTransientMessage("Coming Soon") },
                         modifier = Modifier.fillMaxSize()
                     )
+                } else if (isPostTabActive) {
+                    if (showPostUploadProgress) {
+                        PostUploadProgressScreen(
+                            state = postUploadState,
+                            onBack = {
+                                showPostUploadProgress = false
+                                onSelectTab(MainTab.HOME)
+                            },
+                            onResolveDuplicate = { action, reason ->
+                                val pid = postUploadState.postId ?: return@PostUploadProgressScreen
+                                onResolvePostDuplicate(pid, action, reason)
+                            },
+                            onDone = {
+                                com.telefam.forrum.data.posts.PostUploadTracker.reset()
+                                showPostUploadProgress = false
+                                onSelectTab(MainTab.HOME)
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        CreatePostScreen(
+                            displayName = uiState.ownerDisplayName.ifBlank { uiState.profileName },
+                            avatarUrl = uiState.ownerAvatarUrl,
+                            isVerified = uiState.ownerIsVerified,
+                            postApi = postApi,
+                            onBack = { onSelectTab(MainTab.HOME) },
+                            onPostEnqueued = { showPostUploadProgress = true },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 } else {
                     AnimatedContent(
                         targetState = Pair(uiState.headerDestination, uiState.selectedTab),
@@ -418,16 +464,18 @@ fun HomeScreen(
                 }
             }
 
-            // Persistent 5-item bottom navigation bar with elevated center crimson + Post button
-            MainBottomNavBar(
-                selectedTab = uiState.selectedTab,
-                avatarBitmap = uiState.profileAvatarBitmap,
-                chatsUnreadCount = if (uiState.chatsTabBadgeCleared) 0 else uiState.totalChatUnread,
-                isDark = isDark,
-                barBg = barBg,
-                dividerColor = dividerColor,
-                onSelectTab = onSelectTab
-            )
+            // Persistent 5-item bottom navigation bar (hidden during full-screen Post composer / upload)
+            if (!isPostTabActive) {
+                MainBottomNavBar(
+                    selectedTab = uiState.selectedTab,
+                    avatarBitmap = uiState.profileAvatarBitmap,
+                    chatsUnreadCount = if (uiState.chatsTabBadgeCleared) 0 else uiState.totalChatUnread,
+                    isDark = isDark,
+                    barBg = barBg,
+                    dividerColor = dividerColor,
+                    onSelectTab = onSelectTab
+                )
+            }
         }
 
         // Full-bleed visited User Profile overlay preserving Home/Contacts state underneath
@@ -491,7 +539,9 @@ fun HomeScreen(
         if (activeConv != null && klipdropRepository != null && voiceController != null && onFetchChatSafetyNumber != null) {
             ChatRoomScreen(
                 conversation = activeConv,
+                allConversations = uiState.conversations,
                 messages = uiState.activeChatMessages,
+                disintegratingMessageIds = uiState.disintegratingMessageIds,
                 isPeerTyping = activeConv.peerUserId in uiState.typingPeerIds,
                 chatTheme = uiState.chatTheme,
                 klipdrop = klipdropRepository,
@@ -510,6 +560,15 @@ fun HomeScreen(
                 onFetchSafetyNumber = onFetchChatSafetyNumber,
                 onConsumeViewOnce = onConsumeViewOnce,
                 onRetryMessage = onRetryChatMessage,
+                onReactToMessage = onReactChatMessage,
+                onEditMessage = onEditChatMessage,
+                onPinMessage = onPinChatMessage,
+                onUnpinMessage = onUnpinChatMessage,
+                onReplacePinnedMessage = onReplacePinnedChatMessage,
+                onDeleteForMe = onDeleteChatMessageForMe,
+                onDeleteForEveryone = onUnsendChatMessageForEveryone,
+                onForwardMessage = onForwardChatMessage,
+                onOpenForwardedProfile = onOpenForwardedSenderProfile,
                 onFeedback = onShowTransientMessage,
                 onComingSoon = { onShowTransientMessage("Coming Soon") }
             )

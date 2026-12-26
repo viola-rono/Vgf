@@ -62,7 +62,8 @@ data class ChatPrivacyWireDto(
     val whoCanCopyMessage: String = "ANYONE",
     val onlineIndicators: String = "ANYONE",
     val lastSeen: String = "ANYONE",
-    val whoCanMessage: String = "ANYONE"
+    val whoCanMessage: String = "ANYONE",
+    val whoCanForward: String = "ANYONE"
 )
 
 @JsonClass(generateAdapter = true)
@@ -75,7 +76,95 @@ data class EffectiveChatPrivacyWireDto(
     val canSaveMedia: Boolean = true,
     val canCopyMessage: Boolean = true,
     val showOnline: Boolean = true,
-    val showLastSeen: Boolean = true
+    val showLastSeen: Boolean = true,
+    val canForward: Boolean = true
+)
+
+@JsonClass(generateAdapter = true)
+data class MessageReactionWireDto(
+    val userId: String,
+    val emoji: String
+)
+
+@JsonClass(generateAdapter = true)
+data class PinnedMessageWireDto(
+    val conversationId: String,
+    val clientMessageId: String,
+    val contentKind: String = "text",
+    val pinnedByUserId: String? = null,
+    val pinnedAtEpochMs: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class ForwardedFromWireDto(
+    val userId: String,
+    val displayName: String,
+    val username: String = "",
+    val avatarUrl: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ToggleReactionWireRequest(val emoji: String)
+
+@JsonClass(generateAdapter = true)
+data class ToggleReactionWireResponse(
+    val active: Boolean,
+    val emoji: String,
+    val reactions: List<MessageReactionWireDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class EditMessageEnvelopeWireDto(
+    val recipientDeviceId: String,
+    val messageType: Int,
+    val ciphertextB64: String
+)
+
+@JsonClass(generateAdapter = true)
+data class EditMessageWireRequest(val envelopes: List<EditMessageEnvelopeWireDto>)
+
+@JsonClass(generateAdapter = true)
+data class EditMessageWireResponse(
+    val conversationId: String,
+    val clientMessageId: String,
+    val editedAtEpochMs: Long
+)
+
+@JsonClass(generateAdapter = true)
+data class PinsListWireResponse(val items: List<PinnedMessageWireDto> = emptyList())
+
+@JsonClass(generateAdapter = true)
+data class PinLimitConflictWireResponse(
+    val error: String = "PIN_LIMIT_REACHED",
+    val activePins: List<PinnedMessageWireDto> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class UnsendMessageWireResponse(
+    val conversationId: String,
+    val clientMessageId: String,
+    val unsentAtEpochMs: Long,
+    val recipientUnreadCount: Int = 0,
+    val unreadCountDelta: Int = 0
+)
+
+@JsonClass(generateAdapter = true)
+data class ForwardRecipientBatchWireDto(
+    val recipientUserId: String,
+    val envelopes: List<OutgoingEnvelopeWireDto>
+)
+
+@JsonClass(generateAdapter = true)
+data class ForwardMessagesWireRequest(
+    val sourceConversationId: String,
+    val sourceClientMessageId: String,
+    val recipients: List<ForwardRecipientBatchWireDto>
+)
+
+@JsonClass(generateAdapter = true)
+data class ForwardMessagesWireResponse(
+    val forwardedCount: Int = 0,
+    val forwardedFrom: ForwardedFromWireDto? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -108,7 +197,8 @@ data class ConversationSummaryWireDto(
     val requestedById: String? = null,
     val peerLastReadAtEpochMs: Long = 0L,
     val peerLastDeliveredAtEpochMs: Long = 0L,
-    val effectivePrivacy: EffectiveChatPrivacyWireDto = EffectiveChatPrivacyWireDto()
+    val effectivePrivacy: EffectiveChatPrivacyWireDto = EffectiveChatPrivacyWireDto(),
+    val pinnedMessages: List<PinnedMessageWireDto> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -156,7 +246,11 @@ data class ChatMessageWireDto(
     val isViewOnce: Boolean = false,
     val viewOnceConsumed: Boolean = false,
     val expiresAtEpochMs: Long? = null,
-    val serverTsEpochMs: Long
+    val serverTsEpochMs: Long,
+    val editedAtEpochMs: Long? = null,
+    val unsentAtEpochMs: Long? = null,
+    val forwardedFrom: ForwardedFromWireDto? = null,
+    val reactions: List<MessageReactionWireDto> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -279,6 +373,50 @@ interface TelefamChatApi {
 
     @POST("v1/chats/messages/{messageId}/view-once-consumed")
     suspend fun markViewOnceConsumed(@Path("messageId") messageId: String): Response<Unit>
+
+    @PUT("v1/chats/{conversationId}/messages/{clientMessageId}/reaction")
+    suspend fun toggleReaction(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String,
+        @Body body: ToggleReactionWireRequest
+    ): Response<ToggleReactionWireResponse>
+
+    @PUT("v1/chats/{conversationId}/messages/{clientMessageId}")
+    suspend fun editMessage(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String,
+        @Body body: EditMessageWireRequest
+    ): Response<EditMessageWireResponse>
+
+    @GET("v1/chats/{conversationId}/pins")
+    suspend fun listPinnedMessages(@Path("conversationId") conversationId: String): Response<PinsListWireResponse>
+
+    @POST("v1/chats/{conversationId}/messages/{clientMessageId}/pin")
+    suspend fun pinMessage(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String
+    ): Response<PinsListWireResponse>
+
+    @DELETE("v1/chats/{conversationId}/messages/{clientMessageId}/pin")
+    suspend fun unpinMessage(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String
+    ): Response<PinsListWireResponse>
+
+    @DELETE("v1/chats/{conversationId}/messages/{clientMessageId}/me")
+    suspend fun deleteMessageForMe(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String
+    ): Response<Unit>
+
+    @DELETE("v1/chats/{conversationId}/messages/{clientMessageId}")
+    suspend fun unsendMessageForEveryone(
+        @Path("conversationId") conversationId: String,
+        @Path("clientMessageId") clientMessageId: String
+    ): Response<UnsendMessageWireResponse>
+
+    @POST("v1/chats/messages/forward")
+    suspend fun forwardMessages(@Body body: ForwardMessagesWireRequest): Response<ForwardMessagesWireResponse>
 
     @PUT("v1/chat-backups/pin")
     suspend fun savePinBackup(@Body body: PinBackupWireDto): Response<Unit>
