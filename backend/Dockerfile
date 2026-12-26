@@ -5,7 +5,9 @@ COPY src ./src
 RUN gradle installDist --no-daemon
 
 FROM eclipse-temurin:21-jre-alpine
-RUN addgroup -S telefam && adduser -S telefam -G telefam
+RUN apk add --no-cache ffmpeg \
+    && addgroup -S telefam \
+    && adduser -S telefam -G telefam
 WORKDIR /app
 COPY --from=builder /app/build/install/telefam-auth-backend /app
 USER telefam
