@@ -4,7 +4,7 @@ COPY backend ./backend
 RUN gradle -p backend installDist --no-daemon
 
 FROM eclipse-temurin:21-jre-alpine
-RUN apk add --no-cache su-exec
+RUN apk add --no-cache su-exec ffmpeg
 RUN addgroup -S telefam && adduser -S telefam -G telefam
 WORKDIR /app
 COPY --from=builder /src/backend/build/install/telefam-auth-backend /app
