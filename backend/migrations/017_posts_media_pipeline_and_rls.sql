@@ -348,8 +348,8 @@ CREATE POLICY posts_select_rls ON posts
         OR (
             deleted_at IS NULL AND publish_state = 'PUBLISHED' AND visibility = 'FRIENDS'
             AND EXISTS (
-                SELECT 1 FROM follows f1
-                JOIN follows f2 ON f1.follower_id = f2.followee_id AND f1.followee_id = f2.follower_id
+                SELECT 1 FROM user_follows f1
+                JOIN user_follows f2 ON f1.follower_id = f2.followee_id AND f1.followee_id = f2.follower_id
                 WHERE f1.follower_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
                   AND f1.followee_id = posts.owner_user_id
             )
@@ -357,7 +357,7 @@ CREATE POLICY posts_select_rls ON posts
         OR (
             deleted_at IS NULL AND publish_state = 'PUBLISHED' AND visibility = 'SUBSCRIBERS'
             AND EXISTS (
-                SELECT 1 FROM follows f
+                SELECT 1 FROM user_follows f
                 WHERE f.follower_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid
                   AND f.followee_id = posts.owner_user_id
             )

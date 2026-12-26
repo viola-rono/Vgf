@@ -630,8 +630,8 @@ class PostDatabase(private val authDb: AuthDatabase) {
             """
             SELECT u.id, u.display_name, u.username, u.avatar_key, u.is_verified
             FROM users u
-            JOIN follows f1 ON f1.follower_id = ? AND f1.followee_id = u.id
-            JOIN follows f2 ON f2.follower_id = u.id AND f2.followee_id = ?
+            JOIN user_follows f1 ON f1.follower_id = ? AND f1.followee_id = u.id
+            JOIN user_follows f2 ON f2.follower_id = u.id AND f2.followee_id = ?
             WHERE u.id <> ?
               AND (? = '%%' OR LOWER(u.username) LIKE ? OR LOWER(u.display_name) LIKE ?)
             ORDER BY u.display_name ASC

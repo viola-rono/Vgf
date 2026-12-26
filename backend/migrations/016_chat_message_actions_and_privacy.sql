@@ -31,6 +31,26 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_conv_unsent
     WHERE unsent_at IS NULL;
 
 -- 3. Per-user emoji reactions (multiple users can react to the same message; toggled per user+emoji).
+-- Early deployments created an empty legacy reaction table keyed by message_id.
+-- Preserve it when empty so the new conversation-aware schema can be created.
+DO $$
+BEGIN
+    IF to_regclass('public.chat_message_reactions') IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'public'
+             AND table_name = 'chat_message_reactions'
+             AND column_name = 'conversation_id'
+       ) THEN
+        IF (SELECT COUNT(*) FROM chat_message_reactions) = 0 THEN
+            ALTER TABLE chat_message_reactions RENAME TO chat_message_reactions_legacy_20261226;
+        ELSE
+            RAISE EXCEPTION 'legacy chat_message_reactions contains data; migrate before applying migration 016';
+        END IF;
+    END IF;
+END
+$$;
+
 CREATE TABLE IF NOT EXISTS chat_message_reactions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     conversation_id UUID NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
